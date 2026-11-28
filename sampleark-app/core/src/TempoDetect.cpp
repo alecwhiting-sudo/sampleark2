@@ -146,8 +146,21 @@ TempoEstimate detectTempo (const float* mono, int n, double sr, const TempoDetec
     const double seconds = n / sr;
     if (seconds < 2.0 * 60.0 / opts.maxBpm + 0.1) return est;               // needs a couple of beats
 
-    const std::vector<float> o = onsetEnvelope (mono, n, hop, fps, sr);
+    std::vector<float> o = onsetEnvelope (mono, n, hop, fps, sr);
     const int frames = (int) o.size();
+
+    // The envelope treats the region as starting from silence, so the opening hit is measured
+    // against nothing while every later hit is measured against whatever rings under it (a
+    // bassline, a pad). On busy loops that makes the first onset many times taller than the rest:
+    // it swamps the peak count (a one-bar house loop read as a one-shot) and the correlation.
+    // Cap the opening ~60 ms at the tallest onset found after it.
+    {
+        const int head = std::min (frames, (int) std::lround (0.06 * fps));
+        float restMax = 0.0f;
+        for (int f = head; f < frames; ++f) restMax = std::max (restMax, o[(size_t) f]);
+        if (restMax > 0.0f)
+            for (int f = 0; f < head; ++f) o[(size_t) f] = std::min (o[(size_t) f], restMax);
+    }
     double energy = 0.0;
     for (float v : o) energy += (double) v * v;
     if (frames < 8 || energy <= 1.0e-9) return est;

@@ -100,8 +100,14 @@ public:
     // Live transformer feedback for the FX-graph: the selected slot's params with modulation
     // applied at the current playback position (returns the base params when not playing), plus
     // a test for whether any ON transformer targets the slot (so the UI can animate only then).
-    std::vector<float> liveParams (int slot) const;
-    bool isSlotModulated (int slot) const;
+    std::vector<float> liveParams (int slot, bool withLfo = true) const;
+    // A synced Delay's division at the playhead after Time modulation; -1 if free / not playing.
+    int liveDelaySyncIndex (int slot) const;
+    // The Delay's time in seconds as the render plays it at the playhead (set time when stopped).
+    double liveDelaySeconds (int slot) const;
+    bool isSlotModulated (int slot) const;      // a transformer or the slot's own LFO moves it
+    // The slot's LFO at the playhead: offset added to param `target` (0 / -1 when idle or off).
+    float liveLfoOffset (int slot, int& target) const;
 
     // Dynamics metering captured during the main render (Compression/Limiter editors). Output
     // level is post-effect (post-makeup) dBFS; gain reduction is dB (>= 0). "At" variants read the
@@ -162,6 +168,10 @@ public:
     // Peak-per-column of the loaded source. channel < 0 = combined (max across channels);
     // otherwise that single channel. Used by the SAMPLE panel's Stereo/Combined views.
     std::vector<float> sourcePeaks (int numColumns, int channel) const;
+    // Same, over a window of the source [fromFrac, toFrac) (fractions of the whole file) — the
+    // SAMPLE panel's zoomed view. Every column covers at least one sample, so a deep zoom draws
+    // a stepped waveform rather than gaps.
+    std::vector<float> sourcePeaks (int numColumns, int channel, double fromFrac, double toFrac) const;
     int  sourceChannels() const               { return sampleBuffer.getNumChannels(); }
     // The trimmed region's length in OUTPUT time (after the pitch/tempo stage), excluding any tail.
     double dryRegionSeconds() const           { return fileSampleRate > 0.0 ? regionOutSamples (prepParams, tempoBpm) / fileSampleRate : 0.0; }

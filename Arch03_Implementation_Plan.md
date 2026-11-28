@@ -187,7 +187,7 @@ Goal: a producer points SampleArk at their sample folders once, then **browses a
 - [x] **Browse + audition:** click a file to load it into the SAMPLE panel (same path as LOAD SAMPLE); Up/Down step through the files and auto-load, so `P` auditions immediately.
 - [x] **Right-region sharing:** INPUTS + VARIATIONS split the right region (INPUTS top, VARIATIONS bottom) when both shown; either alone takes the full right region; neither gives the left stack full width.
 - [x] Selection is **non-destructive**: browsing/loading only sets the source; loaded file is highlighted. Wheel scroll + scrollbar thumb.
-- [ ] Persist the chosen folder + last-open folder across launches — deferred (defaults to the user Music folder; first listing of a protected folder triggers the macOS privacy prompt once).
+- [x] Persist the default input folder + last/default output folders across launches — PREFS window, `AppSettings` (2026-11-27). Fallback is the home folder, never ~/Music (listing it triggers the Apple Music / media-library prompt).
 - [ ] Waveform thumbnails / duration per input row — deferred (name-only for v1).
 
 Decision this unlocks: does an in-app library browser make the drop→hear→next loop fast enough to keep producers inside SampleArk, before variations multiply the output side?

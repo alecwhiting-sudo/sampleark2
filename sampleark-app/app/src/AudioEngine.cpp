@@ -1,4 +1,5 @@
 #include "AudioEngine.h"
+#include "FxLfo.h"
 
 namespace
 {
@@ -443,10 +444,56 @@ bool AudioEngine::isSlotModulated (int slot) const
     for (const auto& t : transformerArray)
         if (t.on && t.kind == TransTarget::EffectParam && t.slot == slot)
             return true;
-    return false;
+    const auto& s = fxRack.slots()[(size_t) juce::jlimit (0, kNumSlots - 1, slot)];
+    return s.on && lfo::targetParam (fxInfo (s.type), s.params) >= 0;
 }
 
-std::vector<float> AudioEngine::liveParams (int slot) const
+// How far modulation pushes a Delay's Time away from its knob at the playhead — the same sum the
+// render feeds DelayProc: knob + transformers (clamped together), then the LFO unclamped.
+static double liveDelayDev (const AudioEngine& e, int slot, const std::vector<float>& base)
+{
+    float timeVal = e.liveParams (slot, false)[0];
+    int t = -1;
+    const float off = e.liveLfoOffset (slot, t);
+    if (t == 0) timeVal += off;
+    return (double) timeVal - base[0];
+}
+
+int AudioEngine::liveDelaySyncIndex (int slot) const
+{
+    slot = juce::jlimit (0, kNumSlots - 1, slot);
+    const auto& s = fxRack.slots()[(size_t) slot];
+    if (s.type != FxType::Delay || s.params.size() < 6 || ! isPlaying()) return -1;
+    const int sync = (int) std::round (s.params[5]);
+    if (sync <= 0) return -1;
+    return delayModulatedSyncIndex (sync, liveDelayDev (*this, slot, s.params));
+}
+
+double AudioEngine::liveDelaySeconds (int slot) const
+{
+    slot = juce::jlimit (0, kNumSlots - 1, slot);
+    const auto& s = fxRack.slots()[(size_t) slot];
+    if (s.type != FxType::Delay || s.params.size() < 6) return -1.0;
+    const double set = delayTimeSeconds (s.params, tempoBpm);
+    if (! isPlaying()) return set;
+    const int sync = (int) std::round (s.params[5]);
+    if (sync > 0)
+        return delaySyncBeats (delayModulatedSyncIndex (sync, liveDelayDev (*this, slot, s.params))) * 60.0 / juce::jmax (1.0, tempoBpm);
+    // free: octaves around the set time, as DelayProc glides (x4 cap)
+    return set * std::pow (2.0, juce::jlimit (-1.0, 1.0, liveDelayDev (*this, slot, s.params)) * 2.0);
+}
+
+float AudioEngine::liveLfoOffset (int slot, int& target) const
+{
+    target = -1;
+    slot = juce::jlimit (0, kNumSlots - 1, slot);
+    const auto& s = fxRack.slots()[(size_t) slot];
+    if (! isPlaying() || fileSampleRate <= 0.0 || ! s.on) return 0.0f;
+    const int pos = (int) (transport.getCurrentPosition() * fileSampleRate);   // same clock as liveParams
+    return lfo::offsetAt (fxInfo (s.type), s.params, fileSampleRate, tempoBpm, slot, pos, &target);
+}
+
+std::vector<float> AudioEngine::liveParams (int slot, bool withLfo) const
 {
     slot = juce::jlimit (0, kNumSlots - 1, slot);
     const auto& base = fxRack.slots()[(size_t) slot].params;
@@ -469,6 +516,11 @@ std::vector<float> AudioEngine::liveParams (int slot) const
                 add += t.depth * (shapeEval (t, transPhase (t, pos, outLen, fileSampleRate, tempoBpm)) * 2.0f - 1.0f);
         out[(size_t) pi] = juce::jlimit (0.0f, 1.0f, out[(size_t) pi] + add);
     }
+    if (! withLfo) return out;
+    int lfoTarget = -1;                                  // and the slot's own LFO, as the render adds it
+    const float lfoOff = liveLfoOffset (slot, lfoTarget);
+    if (juce::isPositiveAndBelow (lfoTarget, (int) out.size()))
+        out[(size_t) lfoTarget] = juce::jlimit (0.0f, 1.0f, out[(size_t) lfoTarget] + lfoOff);
     return out;
 }
 
@@ -972,16 +1024,23 @@ std::vector<float> AudioEngine::outputPeaks (int numColumns, int channel) const
 
 std::vector<float> AudioEngine::sourcePeaks (int numColumns, int channel) const
 {
+    return sourcePeaks (numColumns, channel, 0.0, 1.0);
+}
+
+std::vector<float> AudioEngine::sourcePeaks (int numColumns, int channel, double fromFrac, double toFrac) const
+{
     std::vector<float> peaks ((size_t) juce::jmax (1, numColumns), 0.0f);
     const int n  = sampleBuffer.getNumSamples();
     const int ch = sampleBuffer.getNumChannels();
-    if (n <= 0 || ch <= 0 || numColumns <= 0)
+    if (n <= 0 || ch <= 0 || numColumns <= 0 || toFrac <= fromFrac)
         return peaks;
 
+    const double a0   = juce::jlimit (0.0, (double) n, fromFrac * n);
+    const double span = juce::jlimit (0.0, (double) n - a0, (toFrac - fromFrac) * n);
     for (int col = 0; col < numColumns; ++col)
     {
-        const long long a = (long long) col * n / numColumns;
-        const long long b = (long long) (col + 1) * n / numColumns;
+        const long long a = (long long) (a0 + span * col / numColumns);
+        const long long b = juce::jmax (a + 1, (long long) (a0 + span * (col + 1) / numColumns));
         float peak = 0.0f;
         for (long long i = a; i < b && i < n; ++i)
         {

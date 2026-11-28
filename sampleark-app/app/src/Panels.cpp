@@ -2,6 +2,7 @@
 #include "Theme.h"
 #include "AudioEngine.h"
 #include "Variations.h"
+#include "FxLfo.h"
 #include <cmath>
 
 using namespace sa::theme;
@@ -192,7 +193,7 @@ void drawTransformerShape (Graphics& g, juce::Rectangle<float> wa, const sa::Tra
 
 // Per-effect editor graph drawn from the slot's live parameters.
 void drawFxGraph (Graphics& g, Rectangle<float> a, const sa::FxSlot& slot,
-                  const std::vector<float>* paramsOverride = nullptr)
+                  const std::vector<float>* paramsOverride = nullptr, double delaySeconds = -1.0)
 {
     const auto& p = (paramsOverride != nullptr && paramsOverride->size() == slot.params.size())
                         ? *paramsOverride : slot.params;
@@ -214,6 +215,8 @@ void drawFxGraph (Graphics& g, Rectangle<float> a, const sa::FxSlot& slot,
                         : (ty == 2) ? (x > cut ? 1.0f : juce::jmax (0.0f, 1.0f - (cut - x) * 4.5f))
                                     : juce::jmax (0.0f, 1.0f - std::abs (x - cut) / 0.16f);
                 m += res * 0.5f * std::exp (-std::pow ((x - cut) / 0.045f, 2.0f));
+                const float mix = p.size() > 4 ? p[4] : 1.0f;      // dry/wet flattens the curve toward unity
+                m = 1.0f + mix * (m - 1.0f);
                 m = juce::jlimit (0.0f, 1.25f, m);
                 const float px = X (x), py = Y (m / 1.25f);
                 if (i == 0) path.startNewSubPath (px, py); else path.lineTo (px, py);
@@ -253,7 +256,10 @@ void drawFxGraph (Graphics& g, Rectangle<float> a, const sa::FxSlot& slot,
         }
         case sa::FxType::Delay:
         {
-            const float sp = 0.09f + p[0] * 0.16f, dec = 0.5f + p[1] * 0.45f;
+            // Echo spacing from the time actually sounding (synced divisions step, free glides),
+            // on the Free knob's 1..1000 ms scale.
+            const float tNorm = delaySeconds > 0.0 ? (float) juce::jlimit (0.0, 1.0, (delaySeconds * 1000.0 - 1.0) / 999.0) : p[0];
+            const float sp = 0.09f + tNorm * 0.16f, dec = 0.5f + p[1] * 0.45f;
             float x = 0.07f, h = 0.82f;
             for (int i = 0; i < 7 && x < 0.98f; ++i)
             {
@@ -266,7 +272,7 @@ void drawFxGraph (Graphics& g, Rectangle<float> a, const sa::FxSlot& slot,
         case sa::FxType::Compression:
         {
             const float thr = p[0], rat = p[1];
-            const double thrDb = -48.0 * (1.0 - thr), ratio = 1.0 + rat * 19.0;
+            const double thrDb = -48.0 * (1.0 - thr), ratio = sa::compRatio (rat);
             for (int i = 0; i <= N; ++i)
             {
                 const float x = (float) i / N;                       // input amplitude 0..1
@@ -512,16 +518,19 @@ TopBar::TopBar()
     loadB.setFontSize (10.5f);
     audioB.setColours (colour::buttonNeutral2, Colour (0xff4a4640), Colour (0xff8c8980));
     audioB.setFontSize (9.5f);
+    prefsB.setColours (colour::buttonNeutral2, Colour (0xff4a4640), Colour (0xff8c8980));
+    prefsB.setFontSize (9.5f);
     for (auto* btn : { &undoB, &redoB }) btn->setFontSize (9.0f);
     setHistory (false, false);
     undoB.onClick = [this] { if (onUndo) onUndo(); };
     redoB.onClick = [this] { if (onRedo) onRedo(); };
-    for (auto* btn : { &playB, &stopB, &loopB, &loadB, &audioB, &undoB, &redoB }) addAndMakeVisible (btn);
+    for (auto* btn : { &playB, &stopB, &loopB, &loadB, &audioB, &prefsB, &undoB, &redoB }) addAndMakeVisible (btn);
     playB.onClick = [this] { if (onPlay) onPlay(); };
     stopB.onClick = [this] { if (onStop) onStop(); };
     loopB.onClick = [this] { if (onLoop) onLoop(); };
     loadB.onClick = [this] { if (onLoad) onLoad(); };
     audioB.onClick = [this] { if (onAudio) onAudio(); };
+    prefsB.onClick = [this] { if (onPrefs) onPrefs(); };
 
     FlatButton* vb[] = { &vSample, &vTrans, &vFx, &vMut, &vVars };
     for (int i = 0; i < 5; ++i)
@@ -617,6 +626,8 @@ void TopBar::resized()
     loadB.setBounds (cv (r.removeFromLeft (140)));
     r.removeFromLeft (8);
     audioB.setBounds (cv (r.removeFromLeft (56)));   // audio-interface selector
+    r.removeFromLeft (4);
+    prefsB.setBounds (cv (r.removeFromLeft (56)));   // preferences (folders), saved across launches
     r.removeFromLeft (8);
     undoB.setBounds (cv (r.removeFromLeft (38)));
     r.removeFromLeft (4);
@@ -738,6 +749,88 @@ juce::Rectangle<int> SourcePanel::stereoToggleBounds() const
     return { t.getX() - 10 - 92, t.getY(), 92, t.getHeight() };
 }
 
+juce::Rectangle<int> SourcePanel::allBounds() const
+{
+    auto s = stereoToggleBounds();
+    return { s.getX() - 10 - 34, s.getY(), 34, s.getHeight() };
+}
+
+juce::Rectangle<int> SourcePanel::fitBounds() const
+{
+    auto a = allBounds();
+    return { a.getX() - 4 - 34, a.getY(), 34, a.getHeight() };
+}
+
+juce::Rectangle<float> SourcePanel::fullRect (juce::Rectangle<float> w) const
+{
+    const double span = juce::jmax (1.0e-9, viewEnd - viewStart);
+    return { w.getX() - (float) (viewStart / span) * w.getWidth(), w.getY(),
+             w.getWidth() / (float) span, w.getHeight() };
+}
+
+double SourcePanel::fracAtX (juce::Rectangle<float> w, float x) const
+{
+    return viewStart + (double) ((x - w.getX()) / juce::jmax (1.0f, w.getWidth())) * (viewEnd - viewStart);
+}
+
+double SourcePanel::minViewSpan() const
+{
+    // Deepest zoom: ~32 samples across the lane — enough to put the start on a single sample.
+    const auto n = engine != nullptr ? engine->lengthFrames() : 0;
+    return n > 32 ? 32.0 / (double) n : 1.0;
+}
+
+void SourcePanel::setView (double start, double end)
+{
+    const double span = juce::jlimit (minViewSpan(), 1.0, end - start);
+    start = juce::jlimit (0.0, 1.0 - span, start);
+    viewStart = start;
+    viewEnd   = start + span;
+    repaint();
+}
+
+void SourcePanel::zoomAround (double anchorFrac, double factor)
+{
+    if (factor <= 0.0) return;
+    const double span = viewEnd - viewStart;
+    const double newSpan = juce::jlimit (minViewSpan(), 1.0, span / factor);
+    // keep the sample under the pointer where it is on screen
+    const double rel = span > 0.0 ? (anchorFrac - viewStart) / span : 0.5;
+    setView (anchorFrac - rel * newSpan, anchorFrac - rel * newSpan + newSpan);
+}
+
+void SourcePanel::fitToRegion()
+{
+    if (engine == nullptr || ! engine->hasFile()) return;
+    const auto& p = engine->prep();
+    const double r = juce::jmax (minViewSpan(), p.endFrac - p.startFrac);
+    const double pad = r * 0.05;
+    setView (p.startFrac - pad, p.startFrac + r + pad);
+    if (viewMode == 1) { viewMode = 2; repaint(); }   // FIT means "show me the source"
+}
+
+void SourcePanel::showAll() { setView (0.0, 1.0); }
+
+void SourcePanel::toggleFit()
+{
+    if (engine == nullptr || ! engine->hasFile()) return;
+    const double s0 = viewStart, s1 = viewEnd;
+    fitToRegion();
+    const bool wasFitted = std::abs (viewStart - s0) < 1.0e-9 && std::abs (viewEnd - s1) < 1.0e-9;
+    if (wasFitted) showAll();
+}
+
+void SourcePanel::syncViewToSource()
+{
+    if (engine == nullptr) return;
+    if (engine->fileName() != viewName || engine->lengthFrames() != viewFrames)
+    {
+        viewName   = engine->fileName();
+        viewFrames = engine->lengthFrames();
+        viewStart = 0.0; viewEnd = 1.0;
+    }
+}
+
 juce::Rectangle<float> SourcePanel::sourceWaveArea() const
 {
     if (viewMode == 1) return {};   // output-only: no source lane
@@ -797,11 +890,18 @@ void SourcePanel::drawSource (Graphics& g, juce::Rectangle<float> lane)
     drawPanel (g, lane, colour::well, colour::borderSubtle, 3.0f);
     auto w = lane.reduced (8.0f, 6.0f);
 
+    // Zoomed, `full` is the whole file at the current zoom — wider than the lane, overhanging
+    // it — and everything is clipped to the lane.
+    juce::Graphics::ScopedSaveState clipState (g);
+    g.reduceClipRegion (lane.getSmallestIntegerContainer());
+    const auto full = fullRect (w);
+
     const auto& p = engine->prep();
-    const float xStart = w.getX() + (float) p.startFrac * w.getWidth();
-    const float xEnd   = w.getX() + (float) p.endFrac   * w.getWidth();
+    const float xStart = full.getX() + (float) p.startFrac * full.getWidth();
+    const float xEnd   = full.getX() + (float) p.endFrac   * full.getWidth();
 
     // Waveform: combined (summed peaks) or stereo (L band over R band). OUTPUT stays combined.
+    // Peaks come from the visible window only, one column per pixel of the lane.
     const int cols = juce::jmax (1, (int) w.getWidth());
     if (stereoView && engine->sourceChannels() >= 2)
     {
@@ -811,32 +911,32 @@ void SourcePanel::drawSource (Graphics& g, juce::Rectangle<float> lane)
         g.fillRect (topB.getX(), topB.getCentreY(), topB.getWidth(), 1.0f);
         g.fillRect (botB.getX(), botB.getCentreY(), botB.getWidth(), 1.0f);
         g.setColour (colour::waveOn);
-        drawPeakBars (g, topB, engine->sourcePeaks (cols, 0));
-        drawPeakBars (g, botB, engine->sourcePeaks (cols, 1));
+        drawPeakBars (g, topB, engine->sourcePeaks (cols, 0, viewStart, viewEnd));
+        drawPeakBars (g, botB, engine->sourcePeaks (cols, 1, viewStart, viewEnd));
     }
     else
     {
         g.setColour (Colour (0x10ffffff));
         g.fillRect (w.getX(), w.getCentreY(), w.getWidth(), 1.0f);
         g.setColour (colour::waveOn);
-        drawPeakBars (g, w, engine->sourcePeaks (cols, -1));
+        drawPeakBars (g, w, engine->sourcePeaks (cols, -1, viewStart, viewEnd));
     }
 
     // With a known loop tempo the SOURCE grid is the loop's own beat, anchored at the trim start
     // (so DETECT visibly lines the grid up with the hits); otherwise the session grid from 0.
     const double srcGridSecs = juce::jmax (1.0, (double) engine->lengthFrames()) / engine->sampleRate();
     if (p.loopBpm > 0.0)
-        drawTempoGrid (g, w.withLeft (xStart), srcGridSecs * (1.0 - p.startFrac), p.loopBpm);
+        drawTempoGrid (g, full.withLeft (xStart), srcGridSecs * (1.0 - p.startFrac), p.loopBpm);
     else
-        drawTempoGrid (g, w, srcGridSecs, engine->tempo());
+        drawTempoGrid (g, full, srcGridSecs, engine->tempo());
 
     g.setColour (Colour (0xaa161513));
-    g.fillRect (lane.getX(), lane.getY(), xStart - lane.getX(), lane.getHeight());
-    g.fillRect (xEnd, lane.getY(), lane.getRight() - xEnd, lane.getHeight());
+    g.fillRect (lane.getX(), lane.getY(), juce::jmax (0.0f, xStart - lane.getX()), lane.getHeight());
+    g.fillRect (xEnd, lane.getY(), juce::jmax (0.0f, lane.getRight() - xEnd), lane.getHeight());
 
     const double srcSecs = juce::jmax (1.0, (double) engine->lengthFrames()) / engine->sampleRate();
-    const float fiPx = (float) (p.fadeInMs  * 0.001 / srcSecs) * w.getWidth();
-    const float foPx = (float) (p.fadeOutMs * 0.001 / srcSecs) * w.getWidth();
+    const float fiPx = (float) (p.fadeInMs  * 0.001 / srcSecs) * full.getWidth();
+    const float foPx = (float) (p.fadeOutMs * 0.001 / srcSecs) * full.getWidth();
     g.setColour (colour::accent.withAlpha (0.7f));
     if (fiPx > 1.0f) g.drawLine (xStart, lane.getBottom(), xStart + fiPx, lane.getY(), 1.2f);
     if (foPx > 1.0f) g.drawLine (xEnd - foPx, lane.getY(), xEnd, lane.getBottom(), 1.2f);
@@ -856,6 +956,35 @@ void SourcePanel::drawSource (Graphics& g, juce::Rectangle<float> lane)
         g.setColour (engine->isPlaying() ? colour::accentLight2 : Colour (0x66e9e7e2));
         g.fillRect (px, lane.getY(), engine->isPlaying() ? 1.5f : 1.0f, lane.getHeight());
     }
+
+    if (! isZoomed()) return;
+
+    // Where the view sits in the whole file: a thin strip along the bottom of the lane with the
+    // trim region tinted and the visible window outlined.
+    auto ov = juce::Rectangle<float> (w.getX(), lane.getBottom() - 6.0f, w.getWidth(), 4.0f);
+    g.setColour (Colour (0xcc161513)); g.fillRect (ov.expanded (0.0f, 1.0f));
+    g.setColour (Colour (0x26ffffff)); g.fillRect (ov);
+    g.setColour (colour::accent.withAlpha (0.45f));
+    g.fillRect (ov.getX() + (float) p.startFrac * ov.getWidth(), ov.getY(),
+                juce::jmax (1.0f, (float) (p.endFrac - p.startFrac) * ov.getWidth()), ov.getHeight());
+    g.setColour (colour::ink.withAlpha (0.85f));
+    g.drawRect (ov.getX() + (float) viewStart * ov.getWidth(), ov.getY() - 1.0f,
+                juce::jmax (3.0f, (float) (viewEnd - viewStart) * ov.getWidth()), ov.getHeight() + 2.0f, 1.0f);
+
+    // A trim handle scrolled out of view: an arrow at that edge says which way it is.
+    g.setColour (colour::accent); g.setFont (monoFont (8.0f, true));
+    const int ty = (int) lane.getY() + 12;
+    if (xStart < w.getX())                     g.drawText ("< START", (int) w.getX(), ty, 60, 10, Justification::left);
+    if (xEnd   > w.getRight())                 g.drawText ("END >", (int) w.getRight() - 60, ty, 60, 10, Justification::right);
+    if (xEnd   < w.getX())                     g.drawText ("< END", (int) w.getX(), ty + 11, 60, 10, Justification::left);
+    if (xStart > w.getRight())                 g.drawText ("START >", (int) w.getRight() - 60, ty + 11, 60, 10, Justification::right);
+
+    // zoom factor + the visible time span
+    const double z = 1.0 / (viewEnd - viewStart);
+    g.setColour (colour::faint); g.setFont (monoFont (8.0f, true));
+    g.drawText ("ZOOM x" + juce::String (z, z < 10.0 ? 1 : 0) + "   "
+                + juce::String (viewStart * srcSecs, 3) + " - " + juce::String (viewEnd * srcSecs, 3) + "s",
+                juce::Rectangle<int> ((int) w.getRight() - 220, (int) lane.getY() + 2, 220, 10), Justification::topRight);
 }
 
 void SourcePanel::drawOutput (Graphics& g, juce::Rectangle<float> lane)
@@ -946,6 +1075,7 @@ void SourcePanel::paint (Graphics& g)
     drawPanel (g, b, colour::panel, colour::border);
     auto inner = b.reduced (13.0f, 11.0f);
     const bool has = (engine != nullptr && engine->hasFile());
+    syncViewToSource();
 
     auto header = inner.removeFromTop (18.0f).toNearestInt();
     sectionLabel (g, "SAMPLE", header.removeFromLeft (70), colour::dim);
@@ -972,6 +1102,19 @@ void SourcePanel::paint (Graphics& g)
                   colour::buttonNeutral2, colour::borderSubtle,
                   canStereo ? colour::ink : colour::faint, 8.0f);
 
+    // FIT / ALL: zoom the SOURCE lane to the trim region (+5% either side) or the whole file.
+    // ALL lights while zoomed, as the way back.
+    if (has)
+    {
+        pseudoButton (g, fitBounds().toFloat(), "FIT", colour::buttonNeutral2, colour::borderSubtle,
+                      colour::ink, 8.0f);
+        const bool z = isZoomed();
+        pseudoButton (g, allBounds().toFloat(), "ALL",
+                      z ? colour::accent : colour::buttonNeutral2,
+                      z ? colour::accentLight : colour::borderSubtle,
+                      z ? Colour (0xff1a1410) : colour::faint, 8.0f);
+    }
+
     // Source facts, then what the render currently publishes: region + granted tail = the length
     // that plays, exports and gets written.
     juce::String info ("no sample loaded");
@@ -990,7 +1133,7 @@ void SourcePanel::paint (Graphics& g)
              + juce::String (juce::jmax (0.0, outSecs - dry), 2) + " tail)";
     }
     g.setColour (colour::faint); g.setFont (monoFont (9.0f));
-    g.drawText (info, header.withTrimmedRight (136 + 10 + 92), Justification::centredRight);
+    g.drawText (info, header.withTrimmedRight (136 + 10 + 92 + 10 + 72), Justification::centredRight);
 
     inner.removeFromTop (9.0f);
     auto well = inner;
@@ -1036,12 +1179,15 @@ void SourcePanel::mouseDown (const juce::MouseEvent& e)
         return;
     }
     if (stereoToggleBounds().contains (e.getPosition())) { stereoView = ! stereoView; repaint(); return; }
+    if (fitBounds().contains (e.getPosition())) { fitToRegion(); return; }
+    if (allBounds().contains (e.getPosition())) { showAll(); return; }
     if (editOverlayAt (e)) { dragHandle = 0; return; }   // Overlay view: draw the curve on the output
     auto w = sourceWaveArea();
     if (w.isEmpty() || ! w.toFloat().expanded (0.0f, 6.0f).contains (e.position)) { dragHandle = 0; return; }
     const auto& p = engine->prep();
-    const float xStart = w.getX() + (float) p.startFrac * w.getWidth();
-    const float xEnd   = w.getX() + (float) p.endFrac   * w.getWidth();
+    const auto full = fullRect (w);
+    const float xStart = full.getX() + (float) p.startFrac * full.getWidth();
+    const float xEnd   = full.getX() + (float) p.endFrac   * full.getWidth();
     dragHandle = (std::abs (e.position.x - xStart) <= std::abs (e.position.x - xEnd)) ? 1 : 2;
     mouseDrag (e);
 }
@@ -1052,7 +1198,7 @@ void SourcePanel::mouseDrag (const juce::MouseEvent& e)
     if (dragHandle == 0) { editOverlayAt (e); return; }   // continue drawing the overlay curve
     auto w = sourceWaveArea();
     if (w.isEmpty()) return;
-    const float frac = juce::jlimit (0.0f, 1.0f, (e.position.x - w.getX()) / w.getWidth());
+    const float frac = (float) juce::jlimit (0.0, 1.0, fracAtX (w, e.position.x));
     const auto& p = engine->prep();
     if (dragHandle == 1) engine->setTrim (frac, p.endFrac);
     else                 engine->setTrim (p.startFrac, frac);
@@ -1067,11 +1213,54 @@ void SourcePanel::mouseMove (const juce::MouseEvent& e)
         return;
     }
     const auto& p = engine->prep();
-    const float xStart = w.getX() + (float) p.startFrac * w.getWidth();
-    const float xEnd   = w.getX() + (float) p.endFrac   * w.getWidth();
+    const auto full = fullRect (w);
+    const float xStart = full.getX() + (float) p.startFrac * full.getWidth();
+    const float xEnd   = full.getX() + (float) p.endFrac   * full.getWidth();
     const bool nearHandle = w.toFloat().expanded (0.0f, 6.0f).contains (e.position)
                             && std::min (std::abs (e.position.x - xStart), std::abs (e.position.x - xEnd)) < 8.0f;
     setMouseCursor (nearHandle ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+}
+
+void SourcePanel::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wh)
+{
+    // The pointer is the focus: over the SOURCE waveform the gesture zooms/scrolls it; anywhere
+    // else (header, OUTPUT lane) it goes to the parent as before.
+    auto w = sourceWaveArea();
+    if (engine == nullptr || ! engine->hasFile() || w.isEmpty()
+        || ! w.expanded (8.0f, 6.0f).contains (e.position))
+    {
+        juce::Component::mouseWheelMove (e, wh);
+        return;
+    }
+
+    const double anchor = juce::jlimit (0.0, 1.0, fracAtX (w, e.position.x));
+    if (e.mods.isCommandDown() || e.mods.isCtrlDown())
+    {
+        // Zoom is a value, not content: flip macOS natural scrolling back (as TempoField does)
+        // so scrolling up always zooms in.
+        float d = std::abs (wh.deltaX) > std::abs (wh.deltaY) ? -wh.deltaX : wh.deltaY;
+        if (wh.isReversed) d = -d;
+        zoomAround (anchor, std::exp ((double) d * 2.5));
+        return;
+    }
+
+    // Scroll pans the content, so take the deltas as the OS sends them (like a juce::Viewport):
+    // a trackpad swipe follows the fingers and a plain mouse wheel's vertical turn pans sideways.
+    const float d = std::abs (wh.deltaX) > std::abs (wh.deltaY) ? wh.deltaX : wh.deltaY;
+    const double span = viewEnd - viewStart;
+    setView (viewStart - d * span, viewEnd - d * span);
+}
+
+void SourcePanel::mouseMagnify (const juce::MouseEvent& e, float scaleFactor)
+{
+    auto w = sourceWaveArea();
+    if (engine == nullptr || ! engine->hasFile() || w.isEmpty()
+        || ! w.expanded (8.0f, 6.0f).contains (e.position))
+    {
+        juce::Component::mouseMagnify (e, scaleFactor);
+        return;
+    }
+    zoomAround (juce::jlimit (0.0, 1.0, fracAtX (w, e.position.x)), (double) scaleFactor);
 }
 
 // ===================== TRANSFORMERS (M3a) =====================
@@ -1494,8 +1683,15 @@ void PrepPanel::resized()
     if (origT != nullptr)   { origT->setBounds (row.removeFromLeft (86)); row.removeFromLeft (16); }   // gap: "->" painted
     if (targetT != nullptr) { targetT->setBounds (row.removeFromLeft (92)); row.removeFromLeft (6); }
     row.removeFromLeft (4);
-    const int tw = origT != nullptr ? 72 : 80;     // PITCH carries one more group; keep it on one row
-    for (auto* t : toggles) { t->setBounds (row.removeFromLeft (tw).withSizeKeepingCentre (tw, 38)); row.removeFromLeft (6); }
+    if (origT != nullptr)
+    {
+        // PITCH is the widest tab: stack Warp over Resample in one column so the row fits the panel
+        auto col = row.removeFromLeft (92).withSizeKeepingCentre (92, 66);
+        const int th = (col.getHeight() - 6) / juce::jmax (1, (int) toggles.size());
+        for (auto* t : toggles) { t->setBounds (col.removeFromTop (th)); col.removeFromTop (6); }
+        return;
+    }
+    for (auto* t : toggles) { t->setBounds (row.removeFromLeft (80).withSizeKeepingCentre (80, 38)); row.removeFromLeft (6); }
 }
 
 void PrepPanel::paint (Graphics& g)
@@ -1650,6 +1846,21 @@ void RackPanel::mouseUp (const juce::MouseEvent&)
 }
 
 // ===================== EFFECT EDITOR (M3 interactive) =====================
+// Sync option index of a Delay slot (0 = Free).
+static int delaySyncIdx (const FxSlot& s)
+{
+    return s.type == FxType::Delay ? (int) std::round (s.params.size() > 5 ? s.params[5] : 0.0f) : 0;
+}
+
+// Where a knob sits for a param. A synced Delay's Time knob shows the division (notched), not
+// the Free time it keeps underneath.
+static float knobPosition (const FxSlot& s, int pi)
+{
+    if (s.type == FxType::Delay && pi == 0 && delaySyncIdx (s) > 0)
+        return (float) juce::jmax (0, delaySyncRank (delaySyncIdx (s))) / (float) (kDelaySyncSteps - 1);
+    return s.params[(size_t) pi];
+}
+
 void DetailPanel::buildEditor()
 {
     knobs.clear();
@@ -1659,7 +1870,12 @@ void DetailPanel::buildEditor()
     segCounts.clear();
     tailButtons.clear();
     tailKnob.reset();
+    lfoEditor.reset();
     if (engine == nullptr) { builtSlot = -1; return; }
+
+    powerB.setFontSize (9.0f);
+    powerB.onClick = [this] { if (engine != nullptr) engine->rackToggleBypass (engine->selectedSlot()); };
+    addAndMakeVisible (powerB);
 
     const int sel = engine->selectedSlot();
     builtSlot = sel;
@@ -1668,7 +1884,8 @@ void DetailPanel::buildEditor()
     const auto& slot = engine->rack().slots()[sel];
     const auto& info = fxInfo (slot.type);
 
-    for (int i = 0; i < (int) info.params.size(); ++i)
+    const int numMain = lfo::has (info) ? info.lfoBase : (int) info.params.size();   // LFO params get their own section
+    for (int i = 0; i < numMain; ++i)
     {
         const auto& pr = info.params[i];
         if (pr.isSeg())
@@ -1688,15 +1905,52 @@ void DetailPanel::buildEditor()
         {
             auto* k = new Knob (pr.label);
             k->setCore (false);
-            k->setValue (slot.params[i]);
+            k->setValue (knobPosition (slot, i));
             k->setValueField (true);
             // dB readouts for the dynamics gain controls.
             if (slot.type == FxType::Limiter && i == 0)
                 k->valueText = [] (float v) { return juce::String (juce::roundToInt ((v - 1.0f) * 18.0f)) + " dB"; };   // ceiling
+            else if (slot.type == FxType::Compression && i == 1)                                                   // ratio
+            {
+                k->valueText = [] (float v)   // "1.25:1", "4:1"
+                {
+                    return juce::String (sa::compRatio (v), 2).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + ":1";
+                };
+                k->snap = sa::compRatioSnap;
+            }
+            else if (slot.type == FxType::Delay && i == 0)                                                         // time
+            {
+                // Free: 1..1000 ms. Synced: the knob steps through the divisions (shortest first)
+                // and reads out the synced time in ms; the Free time is kept for when you return.
+                k->valueText = [this] (float) -> juce::String
+                {
+                    if (engine == nullptr) return {};
+                    const auto& s = engine->rack().slots()[(size_t) engine->selectedSlot()];
+                    return juce::String (juce::roundToInt (sa::delayTimeSeconds (s.params, engine->tempo()) * 1000.0)) + " ms";
+                };
+                k->snap = [this] (float v)
+                {
+                    if (engine == nullptr || delaySyncIdx (engine->rack().slots()[(size_t) engine->selectedSlot()]) <= 0) return v;
+                    return (float) juce::roundToInt (v * (kDelaySyncSteps - 1)) / (float) (kDelaySyncSteps - 1);
+                };
+                k->onValueChange = [this, sel] (float v)
+                {
+                    const auto& s = engine->rack().slots()[(size_t) sel];
+                    if (delaySyncIdx (s) > 0)
+                        engine->rackSetParam (sel, 5, (float) delaySyncIndexForRank (juce::roundToInt (v * (kDelaySyncSteps - 1))));
+                    else
+                        engine->rackSetParam (sel, 0, v);
+                };
+            }
+            else if (slot.type == FxType::Compression && i == 0)                                                   // threshold
+                k->valueText = [] (float v) { return juce::String (juce::roundToInt (-48.0f * (1.0f - v))) + " dB"; };
+            else if (slot.type == FxType::Filter && i == 4)
+                k->valueText = [] (float v) { return juce::String (juce::roundToInt (v * 100.0f)) + "% wet"; };
             else if ((slot.type == FxType::Compression && i == 4) || (slot.type == FxType::Limiter && i == 2))
                 k->valueText = [] (float v) { return "+" + juce::String (juce::roundToInt (v * 24.0f)) + " dB"; };       // makeup
             const int idx = i;
-            k->onValueChange = [this, sel, idx] (float v) { engine->rackSetParam (sel, idx, v); };
+            if (! k->onValueChange)
+                k->onValueChange = [this, sel, idx] (float v) { engine->rackSetParam (sel, idx, v); };
             if (! info.implemented) k->setInert (true);
             addAndMakeVisible (k);
             knobs.add (k);
@@ -1730,16 +1984,38 @@ void DetailPanel::buildEditor()
         tailKnob->onValueChange = [this, sel] (float v) { engine->rackSetTailAmount (sel, v); };
         addAndMakeVisible (*tailKnob);
     }
+    if (lfo::has (info))
+    {
+        lfoEditor = std::make_unique<LfoEditor> (info,
+            [this, sel] { return engine->rack().slots()[(size_t) sel].params; },
+            [this, sel] (int pi, float v) { engine->rackSetParam (sel, pi, v); },
+            [this] { return engine->tempo(); });
+        addAndMakeVisible (*lfoEditor);
+    }
 
     applyEditorLooks();
     resized();
     repaint();
 }
 
+void DetailPanel::applyPowerLook()
+{
+    if (engine == nullptr) return;
+    const bool on = engine->rack().slots()[(size_t) engine->selectedSlot()].on;
+    powerB.setButtonText (on ? "ON" : "OFF");
+    powerB.setColours (on ? colour::accent : colour::buttonNeutral2,
+                       on ? colour::accentLight : Colour (0xff3a3833),
+                       on ? Colour (0xff1a1410) : colour::faint);
+    powerB.setTooltip (on ? "Effect on - click to bypass (same as the LED in the FX RACK)"
+                          : "Effect bypassed - click to switch on");
+}
+
 void DetailPanel::applyEditorLooks()
 {
     if (engine == nullptr) return;
     const auto& slot = engine->rack().slots()[engine->selectedSlot()];
+    applyPowerLook();
+    if (lfoEditor != nullptr) lfoEditor->refresh();
 
     for (int m = 0; m < tailButtons.size(); ++m)
     {
@@ -1780,7 +2056,7 @@ void DetailPanel::refresh()
     { buildEditor(); return; }
     const auto& slot = engine->rack().slots()[engine->selectedSlot()];
     for (int i = 0; i < knobs.size(); ++i)
-        knobs[i]->setValue (slot.params[(size_t) knobParamIndex[(size_t) i]]);
+        knobs[i]->setValue (knobPosition (slot, knobParamIndex[(size_t) i]));
     applyEditorLooks();
     repaint();
 }
@@ -1789,19 +2065,22 @@ int DetailPanel::graphHeight() const
 {
     // Squeeze toward 200 when the panel is tall; floor at 120 so the controls
     // (not the graph) are what scrolls when the panel is short.
-    int segH = 0;
-    for (size_t grp = 0; grp < segParams.size(); ++grp) segH += 8 + 24;
-    if (! tailButtons.isEmpty()) segH += 8 + 24;
     const int avail = getHeight() - 39 - 24;     // header + top/bottom (12 each) margins
-    return juce::jlimit (120, 200, avail - (12 + 70 + segH));
+    return juce::jlimit (120, 200, avail - (12 + 70 + extraControlsH()));
 }
 
 int DetailPanel::contentHeight() const
 {
-    int segH = 0;
-    for (size_t grp = 0; grp < segParams.size(); ++grp) segH += 8 + 24;
-    if (! tailButtons.isEmpty()) segH += 8 + 24;
-    return 39 + 12 + graphHeight() + 12 + 70 + segH + 12;   // header + margins + graph + controls
+    return 39 + 12 + graphHeight() + 12 + 70 + extraControlsH() + 12;   // header + margins + graph + controls
+}
+
+int DetailPanel::extraControlsH() const
+{
+    int h = 0;
+    for (size_t grp = 0; grp < segParams.size(); ++grp) h += 8 + 24;
+    if (! tailButtons.isEmpty()) h += 8 + 24;
+    if (lfoEditor != nullptr)    h += 14 + LfoEditor::preferredHeight();
+    return h;
 }
 
 int DetailPanel::maxScroll() const
@@ -1819,6 +2098,7 @@ void DetailPanel::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWhee
 void DetailPanel::resized()
 {
     scrollY = juce::jlimit (0, maxScroll(), scrollY);
+    powerB.setBounds (13, 10, 40, 18);            // fixed: same spot in every effect's header
     auto body = getLocalBounds().withTrimmedTop (39).reduced (13, 12);
     body.setY (body.getY() - scrollY);
     body.setHeight (contentHeight());            // natural height so rows below land correctly
@@ -1849,6 +2129,31 @@ void DetailPanel::resized()
             b->setBounds (tailRow.removeFromLeft (44));
             tailRow.removeFromLeft (4);
         }
+    }
+    if (lfoEditor != nullptr)
+    {
+        body.removeFromTop (14);
+        lfoEditor->setBounds (body.removeFromTop (LfoEditor::preferredHeight()));
+    }
+}
+
+void DetailPanel::paintOverChildren (Graphics& g)
+{
+    // While a synced Delay's Time is being stepped, ring the division that is sounding now.
+    if (engine == nullptr) return;
+    const int liveIdx = engine->liveDelaySyncIndex (engine->selectedSlot());
+    if (liveIdx <= 0) return;
+    int btn = 0;
+    for (size_t grp = 0; grp < segParams.size(); ++grp)
+    {
+        if (segParams[grp] == 5 && btn + liveIdx < segButtons.size())
+        {
+            auto r = segButtons[btn + liveIdx]->getBounds().toFloat().expanded (2.0f);
+            g.setColour (colour::accentLight);
+            g.drawRoundedRectangle (r, 4.0f, 2.0f);
+            return;
+        }
+        btn += segCounts[grp];
     }
 }
 
@@ -1882,10 +2187,15 @@ void DetailPanel::handleGraphDrag (const juce::MouseEvent& e)
         case FxType::Filter:     engine->rackSetParam (sel, 0, nx); engine->rackSetParam (sel, 1, ny); break; // cutoff / reso
         case FxType::Distortion: engine->rackSetParam (sel, 0, ny); engine->rackSetParam (sel, 1, nx); break; // drive / tone
         case FxType::Bitcrush:   engine->rackSetParam (sel, 0, ny); engine->rackSetParam (sel, 1, nx); break; // bits / rate
-        case FxType::Delay:   // X = time (free mode only), Y = feedback
+        case FxType::Delay:   // X = time (free) or division (synced), Y = feedback
         {
             const int syncIdx = (int) std::round (slot.params.size() > 5 ? slot.params[5] : 0.0f);
             if (syncIdx <= 0) engine->rackSetParam (sel, 0, nx);
+            else
+            {
+                const int idx = delaySyncIndexForRank (juce::roundToInt (nx * (kDelaySyncSteps - 1)));
+                if (idx != syncIdx) engine->rackSetParam (sel, 5, (float) idx);   // X flicks the division
+            }
             engine->rackSetParam (sel, 1, ny);
             break;
         }
@@ -1904,10 +2214,8 @@ void DetailPanel::paint (Graphics& g)
     const bool impl = info.implemented;
 
     auto header = getLocalBounds().removeFromTop (38).reduced (13, 0);
-    g.setColour (slot.on && impl ? colour::accent : colour::faint2);
-    g.fillEllipse ((float) header.getX(), (float) header.getCentreY() - 3.5f, 7.0f, 7.0f);
-    header.removeFromLeft (14);
-    g.setColour (colour::ink); g.setFont (monoFont (11.0f, true));
+    header.removeFromLeft (40 + 10);              // ON/OFF button (a child component)
+    g.setColour (slot.on ? colour::ink : colour::faint); g.setFont (monoFont (11.0f, true));
     g.drawText (info.name, header.removeFromLeft (90), Justification::centredLeft);
     auto badge = header.removeFromLeft (64).withSizeKeepingCentre (60, 16).toFloat();
     drawPanel (g, badge, colour::buttonNeutral2, Colour (0xff34322e), 2.0f);
@@ -1921,6 +2229,10 @@ void DetailPanel::paint (Graphics& g)
         const int syncIdx = (int) std::round (slot.params.size() > 5 ? slot.params[5] : 0.0f);
         hint = (syncIdx <= 0 ? juce::String ("free  ") : (juce::String (info.params[5].options[syncIdx]) + "  "))
              + juce::String (juce::roundToInt (sec * 1000.0)) + " ms";
+        const int liveIdx = engine->liveDelaySyncIndex (engine->selectedSlot());   // LFO / transformer stepping
+        if (liveIdx > 0 && liveIdx != syncIdx)
+            hint = juce::String (info.params[5].options[syncIdx]) + "  ->  now " + info.params[5].options[liveIdx] + "  "
+                 + juce::String (juce::roundToInt (delaySyncBeats (liveIdx) * 60000.0 / juce::jmax (1.0, engine->tempo()))) + " ms";
         hintAccent = true;
     }
     g.setColour (hintAccent ? colour::accent : colour::faint); g.setFont (monoFont (8.5f, hintAccent));
@@ -1948,7 +2260,8 @@ void DetailPanel::paint (Graphics& g)
             const bool morphing = engine->isSlotModulated (engine->selectedSlot()) && engine->isPlaying();
             std::vector<float> live;
             if (morphing) live = engine->liveParams (engine->selectedSlot());
-            drawFxGraph (g, graph, slot, morphing ? &live : nullptr);
+            drawFxGraph (g, graph, slot, morphing ? &live : nullptr,
+                         slot.type == FxType::Delay ? engine->liveDelaySeconds (engine->selectedSlot()) : -1.0);
 
             if (morphing)
             {
@@ -2253,7 +2566,7 @@ void VariationsPanel::mouseDown (const juce::MouseEvent& e)
     if (row < 0) return;
     const int W = getWidth();
     if (e.x >= W - 13 - 22)                                   { if (onToggleMute) onToggleMute (row); }    // M
-    else if (e.x >= W - 13 - 22 - 8 - 22 && e.x < W - 13 - 22 - 8) { if (onToggleSelect) onToggleSelect (row); } // fav
+    else if (e.x >= 13 + 24 + 8 && e.x < 13 + 24 + 8 + 22)   { if (onToggleSelect) onToggleSelect (row); } // KEEP, beside play
     else                                                     { if (onRecall) onRecall (row); }             // recall recipe + audition
 }
 
@@ -2265,7 +2578,6 @@ void VariationsPanel::paint (Graphics& g)
     const int total = vars ? (int) vars->size() : 0;
     int selected = 0, candidates = 0;
     if (vars) for (auto& v : *vars) { if (v.selected) ++selected; if (! v.baseline) ++candidates; }
-    constexpr int kMaxFav = 8;
 
     // header
     auto header = getLocalBounds().removeFromTop (48).reduced (14, 0);
@@ -2274,8 +2586,9 @@ void VariationsPanel::paint (Graphics& g)
     g.setColour (colour::faint); g.setFont (monoFont (9.5f));
     g.drawText (status.isNotEmpty() ? status : (String (candidates) + " candidates"),
                 header.removeFromLeft (130), Justification::centredLeft);
-    g.setColour (selected >= kMaxFav ? colour::accent : colour::success); g.setFont (monoFont (13.0f, true));
-    g.drawText (String (selected) + " / " + String (kMaxFav), header.removeFromRight (60), Justification::centredRight);
+    // favourited / in the list — no cap, so the right-hand number is just how many there are
+    g.setColour (selected > 0 ? colour::success : colour::faint); g.setFont (monoFont (13.0f, true));
+    g.drawText (String (selected) + " / " + String (total), header.removeFromRight (60), Justification::centredRight);
     header.removeFromRight (8);
     g.setColour (colour::faint); g.setFont (monoFont (9.0f));
     g.drawText ("FAVOURITES", header.removeFromRight (78), Justification::centredRight);
@@ -2313,6 +2626,10 @@ void VariationsPanel::paint (Graphics& g)
             g.setColour (active ? colour::accentLight : Colour (0xff3a3833)); g.drawEllipse (play.reduced (0.5f), 1.0f);
             g.setColour (active ? Colour (0xff1a1410) : Colour (0xffa8a59d)); g.setFont (uiFont (8.0f));
             g.drawText (active ? "*" : ">", play, Justification::centred);
+            row.removeFromLeft (8);
+            auto fav = row.removeFromLeft (22).withSizeKeepingCentre (22, 22).toFloat();   // KEEP, beside play
+            g.setColour (sel ? colour::accent.withAlpha (0.25f) : colour::buttonNeutral2); g.fillEllipse (fav);
+            g.setColour (sel ? colour::accent : Colour (0xff38352f)); g.drawEllipse (fav.reduced (0.5f), 1.0f);
             row.removeFromLeft (9);
             g.setColour (active ? colour::accentLight : (sel ? colour::accent : colour::faint));
             g.setFont (monoFont (10.0f, sel || active || base));
@@ -2323,10 +2640,6 @@ void VariationsPanel::paint (Graphics& g)
             drawPanel (g, mute, v.muted ? colour::accentTint : colour::buttonNeutral2, Colour (0xff38352f), 4.0f);
             g.setColour (v.muted ? colour::accent : Colour (0xff4a4843)); g.setFont (monoFont (9.0f, true));
             g.drawText ("M", mute, Justification::centred);
-            row.removeFromRight (8);
-            auto fav = row.removeFromRight (22).withSizeKeepingCentre (22, 22).toFloat();
-            g.setColour (sel ? colour::accent.withAlpha (0.25f) : colour::buttonNeutral2); g.fillEllipse (fav);
-            g.setColour (sel ? colour::accent : Colour (0xff38352f)); g.drawEllipse (fav.reduced (0.5f), 1.0f);
             row.removeFromRight (8);
             g.setColour (sel ? Colour (0xffcfccc4) : colour::faint); g.setFont (monoFont (10.0f));
             g.drawText (v.name, row.removeFromRight (104), Justification::centredLeft);
@@ -2380,9 +2693,8 @@ namespace { constexpr int kInRowH = 28; }
 
 InputsPanel::InputsPanel()
 {
-    auto start = juce::File::getSpecialLocation (juce::File::userMusicDirectory);
-    if (! start.isDirectory()) start = juce::File::getSpecialLocation (juce::File::userHomeDirectory);
-    setFolder (start);
+    // The starting folder comes from the owner (MainComponent, via AppSettings) — listing a
+    // placeholder here first would trip a macOS folder-access prompt for a folder never shown.
 }
 
 void InputsPanel::setFolder (const juce::File& f)
@@ -2477,9 +2789,21 @@ void InputsPanel::mouseDown (const juce::MouseEvent& e)
 {
     if (folderBtnBounds().contains (e.getPosition()))
     {
-        chooser = std::make_unique<juce::FileChooser> ("Choose a samples folder", folder);
-        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-                              [this] (const juce::FileChooser& fc) { auto d = fc.getResult(); if (d.isDirectory()) setFolder (d); });
+        // Files are selectable too (a folder-only picker greys every file out, which reads as
+        // "can't see my WAVs"): picking a sample opens its folder and loads it.
+        chooser = std::make_unique<juce::FileChooser> ("Choose a samples folder (or a sample in it)", folder, "*.wav;*.aif;*.aiff");
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories
+                                  | juce::FileBrowserComponent::canSelectFiles,
+                              [this] (const juce::FileChooser& fc)
+                              {
+                                  auto d = fc.getResult();
+                                  if (d.isDirectory()) { setFolder (d); return; }
+                                  if (! d.existsAsFile()) return;
+                                  setFolder (d.getParentDirectory());
+                                  loaded = d;
+                                  if (onLoadFile) onLoadFile (d);
+                                  repaint();
+                              });
         return;
     }
     activateRow (rowAt (e.getPosition()));
@@ -2502,7 +2826,9 @@ void InputsPanel::paint (Graphics& g)
     if (rowCount() == 0)
     {
         g.setColour (colour::faint2); g.setFont (monoFont (10.0f));
-        g.drawText ("no audio files in this folder", getLocalBounds().withTrimmedTop (listTop()), Justification::centredTop);
+        g.drawText (folder == juce::File() ? "no folder chosen - click FOLDER, or set a default in PREFS"
+                                           : "no audio files in this folder",
+                    getLocalBounds().withTrimmedTop (listTop()), Justification::centredTop, true);
         return;
     }
 

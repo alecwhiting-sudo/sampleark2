@@ -10,8 +10,11 @@ target_sources(SampleArk PRIVATE
     src/SampleArkLookAndFeel.cpp
     src/MainComponent.cpp
     src/Panels.cpp
+    src/LfoEditor.cpp
+    src/Settings.cpp
     src/AudioEngine.cpp
     src/FxRack.cpp
+    src/FxLfo.cpp
     src/Transformer.cpp
     src/Variations.cpp
 )

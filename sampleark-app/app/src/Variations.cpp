@@ -1,4 +1,5 @@
 #include "Variations.h"
+#include "FxLfo.h"
 #include <cmath>
 
 namespace sa
@@ -34,12 +35,14 @@ bool on (const ScopeMask& m, Scope s) { return m[(size_t) s]; }
 // than per-effect: e.g. a distortion's tone is Filter, its mix is Plug-ins.
 Scope categoryScope (FxType type, int pi)
 {
+    if (const auto& inf = fxInfo (type); inf.lfoBase >= 0 && pi >= inf.lfoBase)
+        return Scope::Plugins;                                       // any effect's assignable LFO
     switch (type)
     {
         case FxType::Distortion:  return pi == 0 ? Scope::Mangle : pi == 1 ? Scope::Filter : Scope::Plugins;
         case FxType::Bitcrush:    return pi <= 1 ? Scope::Mangle : Scope::Plugins;
         case FxType::Compression: return (pi == 2 || pi == 3) ? Scope::Envelopes : Scope::Dynamics;   // atk/rel = envelope
-        case FxType::Filter:      return Scope::Filter;
+        case FxType::Filter:      return pi == 4 ? Scope::Plugins : Scope::Filter;   // mix = Plug-ins, like the other mixes
         case FxType::Delay:       return (pi == 0 || pi == 5) ? Scope::Timing
                                        : (pi == 2 || pi == 3) ? Scope::Filter            // LP/HP tone
                                        : pi == 6              ? Scope::Plugins           // mode
@@ -65,6 +68,9 @@ struct Range { float lo, hi; };
 // parameters with a genuine danger zone are narrowed (Arch05 metadata, normalised units).
 Range musicalRange (FxType type, int pi)
 {
+    if (const auto& inf = fxInfo (type); inf.lfoBase >= 0 && pi == inf.lfoBase + lfo::pDepth)
+        return { 0.0f, 0.25f };                                      // LFO depth: a wobble, not a warble
+
     switch (type)
     {
         case FxType::Filter:      if (pi == 1) return { 0.0f, 0.6f };  break;   // reso > 0.6 self-oscillates

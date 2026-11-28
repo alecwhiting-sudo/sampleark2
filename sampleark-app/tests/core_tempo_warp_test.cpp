@@ -247,6 +247,28 @@ int main()
         check (what, e.lengthLocked);
     }
     {
+        // One bar of house at 130: four-on-the-floor kick with an off-beat bassline under it.
+        // The bass masks every kick except the first (which is measured against silence), so the
+        // opening onset used to dwarf the rest and the loop was rejected as a one-shot.
+        const double bpm = 130.0, beat = 60.0 / bpm;
+        std::vector<float> v ((size_t) (4.0 * beat * kSr), 0.0f);
+        for (int b = 0; b < 4; ++b)
+            for (size_t i = 0; i < (size_t) (0.25 * kSr); ++i)
+            {
+                const size_t k = (size_t) (b * beat * kSr) + i;
+                if (k >= v.size()) break;
+                const double t = (double) i / kSr, f = 50.0 + 120.0 * std::exp (-t * 30.0);
+                v[k] += (float) (0.9 * std::exp (-t * 12.0) * std::sin (2.0 * kPi * f * t));
+            }
+        for (size_t k = 0; k < v.size(); ++k)
+        {
+            const double t = (double) k / kSr;
+            if (std::fmod (t, beat) / beat > 0.5) v[k] += (float) (0.35 * std::sin (2.0 * kPi * 55.0 * t));
+        }
+        const TempoEstimate e = detectTempo (v.data(), (int) v.size(), kSr);
+        check ("one bar of house (kick + off-beat bass) reads 130 BPM", e.valid && std::abs (e.bpm - 130.0) < 0.05, e.bpm);
+    }
+    {
         // A one-shot: a single decaying hit. Nothing periodic to find.
         std::vector<float> v ((size_t) (1.5 * kSr), 0.0f);
         for (size_t i = 0; i < (size_t) (0.4 * kSr); ++i)

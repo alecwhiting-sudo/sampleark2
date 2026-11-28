@@ -3,6 +3,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "FlatButton.h"
 #include "Knob.h"
+#include "LfoEditor.h"
 
 // Main-screen zones. Toolbar + SAMPLE + PREP are live (M1/M2); rack (M3) and
 // mutate/variations (M4) remain painted placeholders until their milestone.
@@ -81,7 +82,7 @@ public:
     void flashMessage (const juce::String&);        // transient line in the filename chip ("undo  Gain")
     void tickFlash();                               // called from the main timer; clears an expired flash
 
-    std::function<void()> onPlay, onStop, onLoad, onLoop, onAudio, onUndo, onRedo;
+    std::function<void()> onPlay, onStop, onLoad, onLoop, onAudio, onPrefs, onUndo, onRedo;
     std::function<void(int)> onEvery;   // combo id: 1 off, 2 quarter, 3 half, 4 bar
     std::function<void(int)> onView;    // view-toggle clicked (zone index 0..5)
     std::function<void(double)> onTempo;// session tempo requested (steppers, drag, wheel, typed)
@@ -89,7 +90,7 @@ public:
 
 private:
     AudioEngine* engine = nullptr;
-    FlatButton playB { "> PLAY" }, stopB { "STOP" }, loopB { "LOOP" }, loadB { "(+) LOAD SAMPLE" }, audioB { "AUDIO" };
+    FlatButton playB { "> PLAY" }, stopB { "STOP" }, loopB { "LOOP" }, loadB { "(+) LOAD SAMPLE" }, audioB { "AUDIO" }, prefsB { "PREFS" };
     FlatButton undoB { "UNDO" }, redoB { "REDO" };
     juce::String flash;                 // transient message shown instead of the file meta line
     juce::uint32 flashUntil = 0;
@@ -111,6 +112,17 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
+    // SOURCE lane zoom/scroll. Only acts while the pointer is over the SOURCE waveform — anywhere
+    // else the gesture passes up as usual. Scroll pans; pinch or Cmd/Ctrl+scroll zooms around
+    // the pointer.
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseMagnify (const juce::MouseEvent&, float scaleFactor) override;
+
+    // FIT = the trim region plus 5% either side (room to pull start left / end right); ALL = the
+    // whole file. toggleFit() is the F key: fit, or back to all if already fitted.
+    void fitToRegion();
+    void showAll();
+    void toggleFit();
 
     // Transformer overlay: when >= 0, that transformer's curve is drawn over the OUTPUT
     // lane and is editable there (used by the Overlay view mode). -1 = off.
@@ -126,6 +138,24 @@ private:
     bool editOverlayAt (const juce::MouseEvent&);    // edit the active curve; true if handled
     juce::Rectangle<int> toggleBounds() const;
     juce::Rectangle<int> stereoToggleBounds() const; // STEREO / COMBINED channel display toggle
+    juce::Rectangle<int> fitBounds() const;          // FIT / ALL zoom buttons (SOURCE lane)
+    juce::Rectangle<int> allBounds() const;
+
+    // The visible window of the source, as fractions of the whole file. The SOURCE lane maps
+    // through the "full" rect — the whole file laid out at the current zoom, overhanging the
+    // lane on either side and clipped to it — so every position (handles, fades, grid, playhead)
+    // keeps its old maths with `w` swapped for `full`.
+    juce::Rectangle<float> fullRect (juce::Rectangle<float> w) const;
+    double fracAtX (juce::Rectangle<float> w, float x) const;
+    double minViewSpan() const;
+    bool   isZoomed() const { return viewEnd - viewStart < 0.999; }
+    void   setView (double start, double end);
+    void   zoomAround (double anchorFrac, double factor);  // factor > 1 = zoom in
+    void   syncViewToSource();                             // a new sample resets the view
+
+    double viewStart = 0.0, viewEnd = 1.0;
+    juce::String viewName;                                 // the source the view belongs to
+    juce::int64  viewFrames = -1;
 
     AudioEngine* engine = nullptr;
     int dragHandle = 0;  // 0 none, 1 start, 2 end
@@ -195,6 +225,7 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void paintOverChildren (juce::Graphics&) override;   // live synced-delay division ring
 private:
     void buildEditor();
     void applyEditorLooks();
@@ -218,6 +249,15 @@ private:
     // slot's tail mode + amount rather than an FxParam, so mutation never touches it.
     juce::OwnedArray<FlatButton> tailButtons;  // OFF / FULL / TIME / xLOOP
     std::unique_ptr<Knob> tailKnob;            // the TIME / xLOOP amount
+
+    // ON/OFF for the shown effect, at the same place in every effect's header; mirrors (and
+    // drives) the LED in that effect's FX RACK row.
+    FlatButton powerB { "ON" };
+    void applyPowerLook();
+
+    // Assignable LFO section, for effects whose FxInfo has one (FxLfo.h).
+    std::unique_ptr<LfoEditor> lfoEditor;
+    int extraControlsH() const;                // seg rows + TAIL row + LFO section
 
     // Dynamics meter ballistics (peak-hold + decay) for the displayed comp/limiter slot.
     int    meterSlot   = -1;                   // resets the holds when the shown slot changes
@@ -295,6 +335,7 @@ public:
 
     void setFolder (const juce::File&);
     void setLoaded (const juce::File& f) { loaded = f; repaint(); }
+    juce::File currentFolder() const { return folder; }
     void step (int dir);    // move selection among files and load it (arrow-key audition)
 
     std::function<void(const juce::File&)> onLoadFile;

@@ -54,6 +54,8 @@ MainComponent::MainComponent()
     topBar.onStop = [this] { stopAll(); };
     topBar.onLoad = [this] { openChooser(); };
     topBar.onAudio = [this] { showAudioSettings(); };
+    topBar.onPrefs = [this] { showPreferences(); };
+    inputs.setFolder (settings.inputStartFolder());
     topBar.onLoop = [this] { engine.setLoop (! engine.isLoopOn()); };
     topBar.onEvery = [this] (int id) { setPlayEvery (id); };
     topBar.onUndo = [this] { doUndo(); };
@@ -219,7 +221,7 @@ void MainComponent::openChooser()
 {
     chooser = std::make_unique<juce::FileChooser> (
         "Load a sample",
-        juce::File::getSpecialLocation (juce::File::userHomeDirectory),
+        settings.inputStartFolder(),
         "*.wav;*.aif;*.aiff");
 
     auto flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
@@ -248,6 +250,11 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
     if (code == 'S' && ! key.getModifiers().isCommandDown())
     {
         stopAll();            // S = stop loop / play-every / playback
+        return true;
+    }
+    if (code == 'F' && ! key.getModifiers().isCommandDown())
+    {
+        source.toggleFit();   // F = zoom SOURCE to the trim region (+5%), again = whole file
         return true;
     }
     if (key == juce::KeyPress ('e', juce::ModifierKeys::commandModifier, 0))
@@ -347,6 +354,23 @@ void MainComponent::showAudioSettings()
     o.launchAsync();
 }
 
+void MainComponent::showPreferences()
+{
+    auto prefs = std::make_unique<PrefsComponent> (
+        settings,
+        [this] { return inputs.currentFolder(); },
+        [this] (const juce::File& start) { inputs.setFolder (start); });   // a new default shows at once
+
+    juce::DialogWindow::LaunchOptions o;
+    o.content.setOwned (prefs.release());
+    o.dialogTitle                   = "Preferences";
+    o.dialogBackgroundColour        = juce::Colour (0xff1b1812);
+    o.escapeKeyTriggersCloseButton  = true;
+    o.useNativeTitleBar             = true;
+    o.resizable                     = false;
+    o.launchAsync();
+}
+
 double MainComponent::intervalMsFor (int comboId) const
 {
     const double beatMs = 60000.0 / engine.tempo();
@@ -396,7 +420,7 @@ void MainComponent::exportPrepped()
     const auto& p = engine.prep();
     const bool retimed = p.followTempo && p.loopBpm > 0.0 && std::abs (engine.tempo() - p.loopBpm) > 0.05;
     const auto bpmTag = juce::String (engine.tempo(), std::abs (engine.tempo() - std::round (engine.tempo())) < 0.05 ? 0 : 1);
-    auto suggested = juce::File::getSpecialLocation (juce::File::userMusicDirectory)
+    auto suggested = settings.outputStartFolder()
                          .getChildFile (stem + (retimed ? "_" + bpmTag + "bpm.wav" : "_prepped.wav"));
 
     chooser = std::make_unique<juce::FileChooser> ("Write this sound (24-bit WAV)",
@@ -406,8 +430,8 @@ void MainComponent::exportPrepped()
     chooser->launchAsync (flags, [this] (const juce::FileChooser& fc)
     {
         auto f = fc.getResult();
-        if (f != juce::File())
-            engine.exportPreppedTo (f, 24);
+        if (f != juce::File() && engine.exportPreppedTo (f, 24))
+            settings.noteOutputFolder (f.getParentDirectory());   // next write opens here
     });
 }
 
@@ -532,7 +556,7 @@ void MainComponent::runMutate (bool replace)
         v.number = num;
         renderVariation (v);
         v.name  = base0 + "_var_" + juce::String (num).paddedLeft ('0', 2);
-        v.selected = replace && (i < kMaxFavourites);   // fresh batch pre-favourites 8; add-on selects none
+        v.selected = replace && (i < kPreselectCount);  // fresh batch pre-favourites 8; add-on selects none
         variationList.push_back (std::move (v));
     }
     lastAuditioned = -1;
@@ -554,16 +578,7 @@ void MainComponent::toggleFavourite (int i)
 {
     if (i < 0 || i >= (int) variationList.size()) return;
     auto& v = variationList[(size_t) i];
-    if (! v.selected)
-    {
-        int count = 0; for (auto& x : variationList) if (x.selected) ++count;
-        if (count >= kMaxFavourites)                // hard cap — refuse and flag it
-        {
-            variations.setStatus (juce::String (kMaxFavourites) + " favourites max");
-            return;
-        }
-    }
-    v.selected = ! v.selected;
+    v.selected = ! v.selected;                       // no cap: write as many as you pick
     variations.setStatus ({});
     variations.repaint();
 }
@@ -627,12 +642,15 @@ void MainComponent::writeSelected()
     for (auto& v : variationList) if (v.selected) ensureCurrent (v);   // at the tempo you are hearing
 
     chooser = std::make_unique<juce::FileChooser> ("Choose a folder to write the selected variations",
-                  juce::File::getSpecialLocation (juce::File::userMusicDirectory));
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                  settings.outputStartFolder());
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories
+                              | juce::FileBrowserComponent::canSelectFiles,   // a file = "write next to this"
         [this] (const juce::FileChooser& fc)
         {
             auto dir = fc.getResult();
+            if (dir.existsAsFile()) dir = dir.getParentDirectory();
             if (! dir.isDirectory()) return;
+            settings.noteOutputFolder (dir);   // next write opens here
             juce::StringArray manifest;
             manifest.add ("# SampleArk variations");
             int written = 0;

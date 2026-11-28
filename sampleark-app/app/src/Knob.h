@@ -29,6 +29,10 @@ public:
 
     std::function<void(float)> onValueChange;
     std::function<juce::String(float)> valueText;   // 0..1 -> readout (e.g. "1.8 Hz")
+    // Optional notches: the dragged value is snapped through this before it is set (e.g. the
+    // compressor's ratio switch). The drag itself accumulates unsnapped, so slow drags still
+    // reach the next notch.
+    std::function<float(float)> snap;
 
     void mouseEnter (const juce::MouseEvent&) override { hovering = true;  repaint(); }
     void mouseExit  (const juce::MouseEvent&) override { hovering = false; repaint(); }
@@ -48,7 +52,8 @@ public:
         const float dv = (dragStartY - e.position.y) / 170.0f * (e.mods.isShiftDown() ? 0.1f : 1.0f);
         dragStartY = e.position.y;
         dragStartValue = juce::jlimit (0.0f, 1.0f, dragStartValue + dv);
-        if (dragStartValue != value) setValue (dragStartValue, true);
+        const float next = snap ? snap (dragStartValue) : dragStartValue;
+        if (next != value) setValue (next, true);
     }
     void mouseUp (const juce::MouseEvent&) override
     {

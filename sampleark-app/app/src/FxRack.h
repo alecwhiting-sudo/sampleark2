@@ -56,12 +56,35 @@ struct FxInfo
     const char* name;
     std::vector<FxParam> params;
     bool implemented;   // has real DSP yet
+    // Assignable LFO (FxLfo.h): params from lfoBase on belong to it; lfoTargets are the param
+    // indices it may move. -1 = no LFO.
+    int lfoBase = -1;
+    std::vector<int> lfoTargets = {};
 };
 
 const FxInfo& fxInfo (FxType);
 
+// Compressor ratio, laid out like a hardware ratio switch: evenly spaced notches on the knob that
+// creep through the low ratios (1, 1.25, 1.5, 1.75, 2, 2.5, 3) and jump through the high ones
+// (4, 5, 6, 8, 10, 12, 16, 20). Between notches the ratio interpolates, so modulation and
+// mutation stay smooth; the knob itself snaps to the notches.
+constexpr int kCompRatioNotches = 15;
+double compRatio (float norm);                 // 0..1 knob -> ratio (1..20)
+float  compRatioSnap (float norm);             // nearest notch, as a 0..1 knob value
+
 // Effective delay time (seconds) from a Delay slot's params + tempo (free ms or note sync).
 double delayTimeSeconds (const std::vector<float>& delayParams, double tempoBpm);
+
+// The Delay's synced divisions ordered by length (shortest first) — what a synced Time knob,
+// graph drag or Time modulation steps through. Rank <-> Sync option index (1..4, 0 = Free).
+constexpr int kDelaySyncSteps = 4;
+int    delaySyncIndexForRank (int rank);      // 0 -> 1/16, 1 -> 1/8, 2 -> 1/8., 3 -> 1/4
+int    delaySyncRank (int syncIndex);         // inverse; -1 for Free
+double delaySyncBeats (int syncIndex);        // length in quarter-note beats
+// A synced Delay's division after Time modulation of `dev` (modulated minus set Time value):
+// one division per 1/6 of the knob's range, so even a shallow LFO flicks between neighbours
+// and full depth reaches every division from any starting one.
+int    delayModulatedSyncIndex (int baseSyncIndex, double dev);
 
 struct FxSlot
 {

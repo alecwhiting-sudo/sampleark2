@@ -1,4 +1,5 @@
 #include "FxRack.h"
+#include "FxLfo.h"
 #include <cmath>
 #include <memory>
 
@@ -9,14 +10,30 @@ const FxInfo& fxInfo (FxType t)
     static const FxInfo infos[] = {
         { "Distortion",  {{"drive","Drive",0.55f},{"tone","Tone",0.5f},{"mix","Mix",0.7f}}, true },
         { "Bitcrush",    {{"bits","Bits",0.45f},{"rate","Rate",0.5f},{"mix","Mix",0.6f}}, true },
-        { "Compression", {{"thr","Thresh",0.45f},{"ratio","Ratio",0.55f},{"atk","Attack",0.3f},{"rel","Release",0.5f},{"makeup","Makeup",0.25f}}, true },
-        { "Delay",       {{"time","Time",0.4f},{"fb","Feedbk",0.45f},{"lp","LP",0.7f},{"hp","HP",0.15f},{"mix","Mix",0.3f},{"sync","Sync",0.0f,{"Free","1/4","1/8","1/8.","1/16"}},{"mode","Mode",0.0f,{"Mono","Ping","Mid"}}}, true },
+        { "Compression", {{"thr","Thresh",0.45f},{"ratio","Ratio",0.5f},{"atk","Attack",0.3f},{"rel","Release",0.5f},{"makeup","Makeup",0.25f}}, true },
+        lfo::withLfo ({ "Delay", {{"time","Time",0.4f},{"fb","Feedbk",0.45f},{"lp","LP",0.7f},{"hp","HP",0.15f},{"mix","Mix",0.3f},{"sync","Sync",0.0f,{"Free","1/4","1/8","1/8.","1/16"}},{"mode","Mode",0.0f,{"Mono","Ping","Mid"}}}, true },
+                      { 0, 1, 2, 3, 4 }),   // LFO -> Time / Feedbk / LP / HP / Mix
         { "Reverb",      {{"size","Size",0.6f},{"decay","Decay",0.5f},{"mix","Mix",0.28f}}, true },
-        { "Filter",      {{"cut","Cutoff",0.66f},{"res","Reso",0.42f},{"env","Env",0.0f},{"type","Type",0.0f,{"LP","BP","HP"}}}, true },
+        { "Filter",      {{"cut","Cutoff",0.66f},{"res","Reso",0.42f},{"env","Env",0.0f},{"type","Type",0.0f,{"LP","BP","HP"}},{"mix","Mix",1.0f}}, true },
         { "Limiter",     {{"ceil","Ceiling",0.85f},{"rel","Release",0.4f},{"makeup","Makeup",0.0f}}, true },
         { "Autopan",     {{"rate","Rate",0.5f},{"depth","Depth",0.45f},{"phase","Phase",0.0f}}, true },
     };
     return infos[(int) t];
+}
+
+double compRatio (float norm)
+{
+    static const double notches[kCompRatioNotches] = { 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
+                                                       5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0 };
+    const double x = juce::jlimit (0.0, 1.0, (double) norm) * (kCompRatioNotches - 1);
+    const int i = juce::jmin (kCompRatioNotches - 2, (int) x);
+    return notches[i] + (notches[i + 1] - notches[i]) * (x - i);
+}
+
+float compRatioSnap (float norm)
+{
+    const int i = juce::roundToInt (juce::jlimit (0.0f, 1.0f, norm) * (kCompRatioNotches - 1));
+    return (float) i / (float) (kCompRatioNotches - 1);
 }
 
 FxSlot::FxSlot (FxType t, bool isOn) : type (t), on (isOn)
@@ -158,8 +175,32 @@ double delayTimeSeconds (const std::vector<float>& p, double tempoBpm)
     if (sync <= 0)
         return 0.001 * (1.0 + time * 999.0);                 // free: 1..1000 ms
     const double beat = 60.0 / juce::jmax (1.0, tempoBpm);   // 1/4 note in seconds
-    const double beats = (sync == 1) ? 1.0 : (sync == 2) ? 0.5 : (sync == 3) ? 0.75 : 0.25;
-    return beats * beat;                                     // 1/4, 1/8, 1/8., 1/16
+    return delaySyncBeats (sync) * beat;                     // 1/4, 1/8, 1/8., 1/16
+}
+
+int delaySyncIndexForRank (int rank)
+{
+    static const int byLength[kDelaySyncSteps] = { 4, 2, 3, 1 };   // 1/16, 1/8, 1/8., 1/4
+    return byLength[juce::jlimit (0, kDelaySyncSteps - 1, rank)];
+}
+
+int delaySyncRank (int syncIndex)
+{
+    for (int r = 0; r < kDelaySyncSteps; ++r)
+        if (delaySyncIndexForRank (r) == syncIndex) return r;
+    return -1;
+}
+
+int delayModulatedSyncIndex (int baseSync, double dev)
+{
+    const int baseRank = juce::jmax (0, delaySyncRank (baseSync));
+    const int steps = (int) std::lround (juce::jlimit (-1.0, 1.0, dev) * 2.0 * (kDelaySyncSteps - 1));
+    return delaySyncIndexForRank (juce::jlimit (0, kDelaySyncSteps - 1, baseRank + steps));
+}
+
+double delaySyncBeats (int sync)
+{
+    return (sync == 1) ? 1.0 : (sync == 2) ? 0.5 : (sync == 3) ? 0.75 : 0.25;
 }
 
 // ---------------- effect DSP: stateful block-processors ----------------
@@ -196,6 +237,7 @@ struct FilterProc : Proc
         const double res = juce::jlimit (0.0f, 1.0f, p[1]);
         const float  env = juce::jlimit (0.0f, 1.0f, p.size() > 2 ? p[2] : 0.0f);
         const int type = (int) std::round (p.size() > 3 ? p[3] : 0.0f);
+        const double mix = juce::jlimit (0.0f, 1.0f, p.size() > 4 ? p[4] : 1.0f);   // dry/wet
         const double baseFc = juce::jlimit (20.0, sr * 0.45, 20.0 * std::pow (1000.0, cut));
         const double k = 1.0 / (0.5 + res * 9.5);
         for (int ch = 0; ch < buf.getNumChannels() && ch < 2; ++ch)
@@ -212,7 +254,8 @@ struct FilterProc : Proc
                 const double a1 = 1.0 / (1.0 + g * (g + k)), a2 = g * a1, a3 = g * a2;
                 const double v3 = x - i2, v1 = a1 * i1 + a2 * v3, v2 = i2 + a2 * i1 + a3 * v3;
                 i1 = 2.0 * v1 - i1; i2 = 2.0 * v2 - i2;
-                d[n] = (float) ((type == 0) ? v2 : (type == 2 ? (x - k * v1 - v2) : v1));
+                const double wet = (type == 0) ? v2 : (type == 2 ? (x - k * v1 - v2) : v1);
+                d[n] = (float) (x + mix * (wet - x));
             }
             ic1[ch] = i1; ic2[ch] = i2; envf[ch] = E;
         }
@@ -276,19 +319,68 @@ struct BitcrushProc : Proc
 
 struct DelayProc : Proc
 {
-    double sr = 44100.0;
-    int ds = 1, wpL = 0, wpR = 0;
+    // The line is sized for the longest modulated time; the read tap sits `dly` samples behind
+    // the write head. Unmodulated, dly is exactly the base time (an integer), so the output is
+    // identical to a fixed-length ring.
+    //   Free:   Time modulation (LFO / transformers) glides the tap in octaves around the knob —
+    //           the tape-style pitch bend.
+    //   Synced: Time modulation STEPS between the synced divisions (1/16 .. 1/4) and each step
+    //           crossfades from the old tap to the new one, so it stays in time and never bends.
+    static constexpr double kMaxOctaves = 2.0;   // free Time swings up to 2 octaves (x4)
+    double sr = 44100.0, beatSec = 0.5, baseTime = 0.4, dly = 1.0, dlyA = 0.0, dlyFrom = 1.0;
+    int cap = 2, ds = 1, wpL = 0, wpR = 0, syncIdx = 0, xfLeft = 0, xfLen = 1;
     std::vector<float> lineL, lineR;
     double l1L=0,l2L=0,h1L=0,h2L=0, l1R=0,l2R=0,h1R=0,h2R=0;
     void prepare (double s, double tempo, const std::vector<float>& base) override
     {
         sr = s;
-        ds = juce::jmax (1, (int) (sa::delayTimeSeconds (base, tempo) * sr));   // time not modulated
-        lineL.assign ((size_t) ds, 0.0f); lineR.assign ((size_t) ds, 0.0f);
+        baseTime = base.empty() ? 0.4 : base[0];
+        syncIdx  = (int) std::round (base.size() > 5 ? base[5] : 0.0f);
+        beatSec  = 60.0 / juce::jmax (1.0, tempo);
+        ds  = juce::jmax (1, (int) (sa::delayTimeSeconds (base, tempo) * sr));
+        dly = dlyFrom = (double) ds;
+        xfLeft = 0;
+        xfLen  = juce::jmax (1, (int) (0.010 * sr));             // 10 ms crossfade per synced step
+        dlyA = 1.0 - std::exp (-1.0 / (0.005 * sr));            // ~5 ms glide between block targets
+        // Free: up to 2 octaves up. Synced: up to 1/4 from 1/16 — also x4.
+        cap = (int) std::ceil (ds * std::pow (2.0, kMaxOctaves)) + 4;
+        lineL.assign ((size_t) cap, 0.0f); lineR.assign ((size_t) cap, 0.0f);
         wpL = wpR = 0; l1L=l2L=h1L=h2L=l1R=l2R=h1R=h2R=0.0;
+    }
+    // Fractional read `d` samples behind write position `wp`.
+    float tap (const std::vector<float>& line, int wp, double d) const
+    {
+        double rp = (double) wp - d;
+        while (rp < 0.0) rp += cap;
+        const int i0 = (int) rp;
+        const float fr = (float) (rp - i0);
+        const float a = line[(size_t) (i0 % cap)];
+        if (fr == 0.0f) return a;
+        return a + fr * (line[(size_t) ((i0 + 1) % cap)] - a);
+    }
+    // Read through any synced-step crossfade in progress (xf = samples of fade left).
+    float read (const std::vector<float>& line, int wp, double d, int xf) const
+    {
+        const float now = tap (line, wp, d);
+        if (xf <= 0) return now;
+        const float old = (float) xf / (float) xfLen;            // weight of the previous tap
+        return now + old * (tap (line, wp, dlyFrom) - now);
     }
     void process (juce::AudioBuffer<float>& buf, int start, int num, const std::vector<float>& p) override
     {
+        // How far modulation has pushed p[0] away from the knob (0 when unmodulated).
+        const double dev = juce::jlimit (-1.0, 1.0, (double) (p.empty() ? baseTime : p[0]) - baseTime);
+        const bool synced = syncIdx > 0;
+        double dlyTarget = dly;
+        if (synced)
+        {
+            const int idx  = sa::delayModulatedSyncIndex (syncIdx, dev);
+            const double t = (idx == syncIdx) ? (double) ds : (double) (int) (sa::delaySyncBeats (idx) * beatSec * sr);
+            dlyTarget = juce::jlimit (1.0, (double) cap - 2.0, t);
+            if (dlyTarget != dly) { dlyFrom = dly; dly = dlyTarget; xfLeft = xfLen; }   // step + crossfade
+        }
+        else
+            dlyTarget = juce::jlimit (1.0, (double) cap - 2.0, ds * std::pow (2.0, dev * kMaxOctaves));
         const float fb  = juce::jlimit (0.0f, 1.0f, p[1]) * 0.95f;
         const float lp  = juce::jlimit (0.0f, 1.0f, p.size() > 2 ? p[2] : 1.0f);
         const float hp  = juce::jlimit (0.0f, 1.0f, p.size() > 3 ? p[3] : 0.0f);
@@ -317,14 +409,18 @@ struct DelayProc : Proc
                 int& wp = (ch == 0) ? wpL : wpR;
                 double& L1 = (ch==0)?l1L:l1R; double& L2 = (ch==0)?l2L:l2R;
                 double& H1 = (ch==0)?h1L:h1R; double& H2 = (ch==0)?h2L:h2R;
+                double D = dly; int xf = xfLeft;
                 for (int n = start; n < start + num; ++n)
                 {
+                    if (! synced) D += dlyA * (dlyTarget - D);
                     const float x = d[n];
-                    const float f = (float) svf (line[(size_t) wp], L1, L2, H1, H2);
+                    const float f = (float) svf (read (line, wp, D, xf), L1, L2, H1, H2);
+                    if (xf > 0) --xf;
                     d[n] = x * (1.0f - mix) + f * mix;
                     line[(size_t) wp] = std::tanh (x + f * fb);
-                    wp = (wp + 1) % ds;
+                    wp = (wp + 1) % cap;
                 }
+                if (ch == juce::jmin (buf.getNumChannels(), 2) - 1) { dly = D; xfLeft = xf; }
             }
             return;
         }
@@ -334,14 +430,16 @@ struct DelayProc : Proc
         auto* dR = buf.getWritePointer (1);
         for (int n = start; n < start + num; ++n)
         {
+            if (! synced) dly += dlyA * (dlyTarget - dly);
             const float inL = dL[n], inR = dR[n], monoIn = (inL + inR) * 0.5f;
-            const float fL = (float) svf (lineL[(size_t) wpL], l1L, l2L, h1L, h2L);
-            const float fR = (float) svf (lineR[(size_t) wpL], l1R, l2R, h1R, h2R);
+            const float fL = (float) svf (read (lineL, wpL, dly, xfLeft), l1L, l2L, h1L, h2L);
+            const float fR = (float) svf (read (lineR, wpL, dly, xfLeft), l1R, l2R, h1R, h2R);
+            if (xfLeft > 0) --xfLeft;
             lineL[(size_t) wpL] = std::tanh (monoIn + fR * fb);
             lineR[(size_t) wpL] = std::tanh (fL * fb);
             dL[n] = inL * (1.0f - mix) + (fL * (0.5f + 0.5f * width) + fR * (0.5f - 0.5f * width)) * mix;
             dR[n] = inR * (1.0f - mix) + (fR * (0.5f + 0.5f * width) + fL * (0.5f - 0.5f * width)) * mix;
-            wpL = (wpL + 1) % ds;
+            wpL = (wpL + 1) % cap;
         }
     }
 };
@@ -363,7 +461,7 @@ struct CompressionProc : Proc
         const float rel = juce::jlimit (0.0f, 1.0f, p.size() > 3 ? p[3] : 0.5f);
         const float mk  = juce::jlimit (0.0f, 1.0f, p.size() > 4 ? p[4] : 0.25f);
         const double thrDb  = -48.0 * (1.0 - thr);                      // thr=1 -> 0 dB (none), thr=0 -> -48 dB
-        const double ratio  = 1.0 + rat * 19.0;                         // 1:1 .. 20:1
+        const double ratio  = compRatio (rat);                          // 1:1 .. 20:1, notched
         const double atkSec = 0.0001 * std::pow (1000.0, (double) atk); // 0.1 .. 100 ms
         const double relSec = 0.01   * std::pow (100.0,  (double) rel); // 10 .. 1000 ms
         const double aA = 1.0 - std::exp (-1.0 / (atkSec * sr));
@@ -497,13 +595,19 @@ void FxRack::process (juce::AudioBuffer<float>& buffer, double sampleRate, doubl
                       const FxModulation& mod, const FxMeterSink* meter) const
 {
     // Build the active chain (in order) with fresh, prepared processors.
-    struct Entry { int slot; std::unique_ptr<Proc> proc; };
+    struct Entry { int slot; std::unique_ptr<Proc> proc; lfo::Block lfo; };
     std::vector<Entry> chain;
     for (int i = 0; i < kNumSlots; ++i)
     {
         const auto& s = slotArray[i];
         if (! s.on || ! fxInfo (s.type).implemented) continue;
-        if (auto pr = makeProc (s.type)) { pr->prepare (sampleRate, tempoBpm, s.params); chain.push_back ({ i, std::move (pr) }); }
+        if (auto pr = makeProc (s.type))
+        {
+            pr->prepare (sampleRate, tempoBpm, s.params);
+            Entry e { i, std::move (pr), {} };
+            e.lfo.prepare (fxInfo (s.type), sampleRate, tempoBpm, i);
+            chain.push_back (std::move (e));
+        }
     }
 
     const int N = buffer.getNumSamples();
@@ -523,6 +627,7 @@ void FxRack::process (juce::AudioBuffer<float>& buffer, double sampleRate, doubl
                 const float add = mod.paramAdd ? mod.paramAdd (e.slot, pi, start) : 0.0f;
                 ep[pi] = juce::jlimit (0.0f, 1.0f, ep[pi] + add);
             }
+            e.lfo.apply (ep, num);                                 // assignable LFO (no-op if none / depth 0)
             e.proc->process (buffer, start, num, ep);
 
             if (meter && meter->capture)   // post-effect output peak + this effect's gain reduction

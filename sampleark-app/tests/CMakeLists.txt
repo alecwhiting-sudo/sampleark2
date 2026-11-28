@@ -11,6 +11,7 @@ add_test(NAME core_tempo_warp COMMAND core_tempo_warp_test)
 set(SA_ENGINE_SOURCES
     ${CMAKE_SOURCE_DIR}/app/src/AudioEngine.cpp
     ${CMAKE_SOURCE_DIR}/app/src/FxRack.cpp
+    ${CMAKE_SOURCE_DIR}/app/src/FxLfo.cpp
     ${CMAKE_SOURCE_DIR}/app/src/Transformer.cpp
     ${CMAKE_SOURCE_DIR}/app/src/Variations.cpp
 )
@@ -30,3 +31,4 @@ endfunction()
 sa_engine_test(tail_policy_test)
 sa_engine_test(undo_history_test)
 sa_engine_test(tempo_warp_engine_test)
+sa_engine_test(fx_lfo_test)

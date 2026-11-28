@@ -24,9 +24,11 @@ REQUIREMENTS AND INSTALL
 The app is signed and notarised by Apple, so it opens normally. There is no
 "unidentified developer" warning and no need to right-click to open.
 
-The first time you open the INPUTS browser, macOS may ask for permission to
-read your Music folder. That's the file browser listing files - allow it or
-point the browser at a different folder.
+The INPUTS browser starts empty: click FOLDER to pick your samples folder,
+or set a default starting folder (and where writes go) in PREFS so it opens
+there every time. Opening a folder such as Desktop, Documents or Downloads
+for the first time makes macOS ask once for permission - that's the browser
+listing your files. SampleArk never touches Apple Music.
 
 
 THE WINDOW
@@ -226,8 +228,9 @@ In the VARIATIONS list, each row is one variation with a small waveform.
   - Click a row to hear it. It also loads that variation into the rack, so
     you can see exactly what it did and tweak it further.
   - Click the circle on the right of a row to favourite it. Favourites are
-    what get written to disk. You can have up to 8, shown as "3 / 8" in the
-    panel header.
+    what get written to disk, and you can pick as many as you like. The
+    panel header shows favourites / variations, e.g. "3 / 25". A fresh
+    MUTATE batch starts with the first 8 ticked.
   - Click M to mute a row you don't want to hear again.
   - PLAY ALL auditions every unmuted variation in turn, on a loop, so you can
     sit back and listen through the batch. Press it again to stop.
