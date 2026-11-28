@@ -1942,6 +1942,12 @@ void DetailPanel::buildEditor()
                         engine->rackSetParam (sel, 0, v);
                 };
             }
+            else if (slot.type == FxType::Delay && i == 8)                                                         // slew
+                k->valueText = [] (float v)
+                {
+                    const double ms = sa::delaySlewMs (v);
+                    return ms >= 1000.0 ? juce::String (ms / 1000.0, 2) + " s" : juce::String (juce::roundToInt (ms)) + " ms";
+                };
             else if (slot.type == FxType::Compression && i == 0)                                                   // threshold
                 k->valueText = [] (float v) { return juce::String (juce::roundToInt (-48.0f * (1.0f - v))) + " dB"; };
             else if (slot.type == FxType::Filter && i == 4)
@@ -2105,8 +2111,16 @@ void DetailPanel::resized()
     body.removeFromTop (graphHeight());
     body.removeFromTop (12);
     auto row = body.removeFromTop (70);
-    for (auto* k : knobs) { k->setBounds (row.removeFromLeft (54)); row.removeFromLeft (9); }
-    if (tailKnob != nullptr) { tailKnob->setBounds (row.removeFromLeft (54)); row.removeFromLeft (9); }
+    // 54 px knobs, 9 px apart; squeezed (down to 46 / 3) when an effect has more than fit.
+    const int nKnobs = knobs.size() + (tailKnob != nullptr ? 1 : 0);
+    int kw = 54, kg = 9;
+    if (nKnobs * kw + (nKnobs - 1) * kg > row.getWidth())
+    {
+        kg = 3;
+        kw = juce::jmax (46, (row.getWidth() - (nKnobs - 1) * kg) / juce::jmax (1, nKnobs));
+    }
+    for (auto* k : knobs) { k->setBounds (row.removeFromLeft (kw)); row.removeFromLeft (kg); }
+    if (tailKnob != nullptr) { tailKnob->setBounds (row.removeFromLeft (kw)); row.removeFromLeft (kg); }
     int sb = 0;
     for (size_t grp = 0; grp < segParams.size(); ++grp)
     {
@@ -2231,8 +2245,15 @@ void DetailPanel::paint (Graphics& g)
              + juce::String (juce::roundToInt (sec * 1000.0)) + " ms";
         const int liveIdx = engine->liveDelaySyncIndex (engine->selectedSlot());   // LFO / transformer stepping
         if (liveIdx > 0 && liveIdx != syncIdx)
+        {
             hint = juce::String (info.params[5].options[syncIdx]) + "  ->  now " + info.params[5].options[liveIdx] + "  "
                  + juce::String (juce::roundToInt (delaySyncBeats (liveIdx) * 60000.0 / juce::jmax (1.0, engine->tempo()))) + " ms";
+            if ((int) std::round (slot.params.size() > 7 ? slot.params[7] : 0.0f) == 3)   // Pitch: the loop's interval
+            {
+                const int st = juce::roundToInt (12.0 * std::log2 (delaySyncBeats (syncIdx) / delaySyncBeats (liveIdx)));
+                hint << "  " << (st > 0 ? "+" : "") << st << " st";
+            }
+        }
         hintAccent = true;
     }
     g.setColour (hintAccent ? colour::accent : colour::faint); g.setFont (monoFont (8.5f, hintAccent));

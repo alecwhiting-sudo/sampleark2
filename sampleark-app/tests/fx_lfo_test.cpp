@@ -62,7 +62,7 @@ static bool finite (const juce::AudioBuffer<float>& a)
 int main()
 {
     const auto& info = fxInfo (FxType::Delay);
-    check (lfo::has (info) && info.lfoBase == 7 && (int) info.params.size() == 7 + lfo::kNumParams, "Delay carries an LFO block after its 7 params");
+    check (lfo::has (info) && info.lfoBase == 9 && (int) info.params.size() == 9 + lfo::kNumParams, "Delay carries an LFO block after its 9 params");
     check (fxInfo (FxType::Reverb).lfoBase < 0, "effects without one report no LFO");
 
     auto rack = delayOnly();
@@ -152,6 +152,90 @@ int main()
             if (start % 4096 == 0 && std::abs (lfo::offsetAt (info, p, 44100.0, 120.0, s, start) - rendered) > 1.0e-6f) same = false;
         }
         check (same, "live LFO display matches the rendered LFO (S&H, random)");
+    }
+
+    // ---------- CHANGE: what happens to audio already in the loop when Time steps ----------
+    // Synced 1/8 at 120 BPM (250 ms) for the first 2 s, then the LFO (square, Up) drops it to
+    // 1/16 (125 ms). Change = param 7 (Auto, Cut, Tape, Pitch, Spill).
+    {
+        const double sr = 44100.0;
+        auto setup = [&] (int changeMode)
+        {
+            auto r = delayOnly();
+            r.setParam (s, 1, 0.75f); r.setParam (s, 2, 1.0f); r.setParam (s, 3, 0.0f); r.setParam (s, 4, 1.0f);
+            r.setParam (s, 5, 4.0f);                                   // Sync 1/16 (the set time)
+            r.setParam (s, 7, (float) changeMode);
+            r.setParam (s, 8, 0.0f);                                   // Slew 0: instant
+            r.setParam (s, b + lfo::pTarget, 0.0f); r.setParam (s, b + lfo::pShape, 4.0f);   // Sqr
+            r.setParam (s, b + lfo::pPolarity, 1.0f);                  // Up: first half +1 step (1/8), then 0 (1/16)
+            r.setParam (s, b + lfo::pSync, 3.0f);                      // 1 bar = 2 s at 120 -> half = 1 s ... use 2bar
+            r.setParam (s, b + lfo::pSync, 2.0f);                      // 2 bars = 4 s: 1/8 for 2 s, then 1/16
+            r.setParam (s, b + lfo::pDepth, 0.17f);
+            return r;
+        };
+        auto goertzel = [&] (const juce::AudioBuffer<float>& x, double hz, double t0, double t1)
+        {
+            const int a = (int) (t0 * sr), z = (int) (t1 * sr);
+            const double w = 2.0 * juce::MathConstants<double>::pi * hz / sr, c = 2.0 * std::cos (w);
+            double s1 = 0, s2 = 0;
+            for (int i = a; i < z; ++i) { const double s0 = x.getSample (0, i) + c * s1 - s2; s2 = s1; s1 = s0; }
+            return std::sqrt (s1 * s1 + s2 * s2 - c * s1 * s2) / (z - a);
+        };
+        auto burst = [&] (double at)
+        {
+            juce::AudioBuffer<float> x (2, (int) (3.2 * sr)); x.clear();
+            for (int i = 0; i < (int) (0.1 * sr); ++i)
+                for (int c = 0; c < 2; ++c)
+                    x.setSample (c, (int) (at * sr) + i, 0.4f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 440.0 * i / sr));
+            return x;
+        };
+
+        // A 440 Hz burst at the start, recirculating at 250 ms; after the step to 125 ms:
+        auto pitchRun = burst (0.0);  setup (3).process (pitchRun, sr, 120.0);
+        const double p880 = goertzel (pitchRun, 880.0, 2.1, 3.1), p440 = goertzel (pitchRun, 440.0, 2.1, 3.1);
+        std::printf ("   Pitch: after the step 880 Hz %.5f vs 440 Hz %.5f\n", p880, p440);
+        check (p880 > 4.0 * p440, "Pitch: halving the time repitches the loop an octave up");
+
+        auto cutRun = burst (0.0);    setup (1).process (cutRun, sr, 120.0);
+        const double c880 = goertzel (cutRun, 880.0, 2.1, 3.1), c440 = goertzel (cutRun, 440.0, 2.1, 3.1);
+        check (c440 > 4.0 * c880, "Cut: the loop keeps its pitch after the step");
+
+        // New input after the step comes out at normal pitch in Pitch mode
+        auto fresh = burst (2.3);     setup (3).process (fresh, sr, 120.0);
+        const double f440 = goertzel (fresh, 440.0, 2.42, 3.1), f880 = goertzel (fresh, 880.0, 2.42, 3.1);
+        check (f440 > 4.0 * f880, "Pitch: input recorded after the step keeps its pitch");
+
+        // Spill: with a click at 0, echoes after the step stay on the old 250 ms grid (the new
+        // voice gets no input); Cut moves them to the 125 ms grid.
+        auto clicks = [&] (int changeMode)
+        {
+            juce::AudioBuffer<float> x (2, (int) (3.2 * sr)); x.clear();
+            x.setSample (0, 0, 0.6f); x.setSample (1, 0, 0.6f);
+            auto r = setup (changeMode); r.setParam (s, 1, 0.8f);
+            r.process (x, sr, 120.0);
+            bool offOld = false, any = false;
+            const int grid = (int) (0.25 * sr);
+            for (int i = (int) (2.05 * sr); i < x.getNumSamples(); ++i)
+                if (std::abs (x.getSample (0, i)) > 1.0e-4f)
+                {
+                    any = true;
+                    const int m = i % grid;
+                    if (m > 3 && m < grid - 3) offOld = true;
+                }
+            return std::pair<bool, bool> (any, offOld);
+        };
+        const auto spill = clicks (4), cut = clicks (1);
+        check (spill.first && ! spill.second, "Spill: old echoes ring out on the old timing");
+        check (cut.first && cut.second,       "Cut: echoes move to the new timing");
+
+        bool det = true;
+        for (int m = 0; m <= 4; ++m)
+        {
+            auto a = burst (0.0), c = burst (0.0);
+            setup (m).process (a, sr, 120.0); setup (m).process (c, sr, 120.0);
+            det &= diff (a, c) == 0.0 && finite (a);
+        }
+        check (det, "every CHANGE mode is deterministic and bounded");
     }
 
     std::printf ("\n%s\n", failures == 0 ? "ALL PASS" : "FAILURES");

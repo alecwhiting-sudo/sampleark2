@@ -172,6 +172,38 @@ If both Delay and Reverb are set to extend, the longer of the two wins.
 Whatever gets cut off is drawn faded behind a line in the OUTPUT lane, so you
 can see what you're trimming away.
 
+ON / OFF
+
+The button at the left of every effect's header switches that effect on or
+off. It is the same switch as the circle in its FX RACK row.
+
+DELAY: TIME, LFO AND CHANGE
+
+Time reads in ms. With Sync set to a note value, the Time knob (and dragging
+across the graph) clicks between 1/16, 1/8, 1/8. and 1/4 instead.
+
+The LFO section (Delay for now) moves one knob - TO: Time, Feedbk, LP, HP or
+Mix - with a SHAPE (Sine, Tri, Saw, Ramp, Sqr, S&H random steps, Drift smooth
+random), a RATE or a SYNC to the bar, and POLAR (+/- around the knob, Up only,
+Down only). DEPTH 0 = off. On a synced delay an LFO on Time flicks between the
+note values; while playing, the one sounding is ringed and named in the header.
+
+CHANGE decides what happens to the echoes already in the delay when its time
+moves (by the LFO or a transformer):
+
+  Auto    Synced: Cut. Free: a quick Tape glide. (The default.)
+  Cut     Echoes jump to the new time straight away and keep their pitch.
+  Tape    The time slides there; the echoes bend in pitch on the way.
+  Pitch   Varispeed tape: echoes already in the loop are repitched by the
+          change and stay there (1/8 -> 1/16 = an octave up; 1/8 -> 1/8. a
+          fifth down; 1/8. -> 1/4 a fourth down). New sound is not repitched.
+          The header shows the interval, e.g. "+12 st".
+  Spill   The old echoes ring out at the old time while new sound repeats at
+          the new one.
+
+SLEW sets how quickly a change happens: the Cut crossfade, the Tape glide, the
+Pitch speed ramp (0 = instant, up to 2 s).
+
 
 4. ADD A TRANSFORMER
 --------------------

@@ -45,7 +45,8 @@ Scope categoryScope (FxType type, int pi)
         case FxType::Filter:      return pi == 4 ? Scope::Plugins : Scope::Filter;   // mix = Plug-ins, like the other mixes
         case FxType::Delay:       return (pi == 0 || pi == 5) ? Scope::Timing
                                        : (pi == 2 || pi == 3) ? Scope::Filter            // LP/HP tone
-                                       : pi == 6              ? Scope::Plugins           // mode
+                                       : (pi == 6 || pi == 7) ? Scope::Plugins           // mode / change
+                                       : pi == 8              ? Scope::Timing            // slew
                                                              : Scope::Tail;             // feedback/mix
         case FxType::Reverb:      return Scope::Tail;
         case FxType::Limiter:     return pi == 1 ? Scope::Envelopes : Scope::Dynamics;   // release = envelope

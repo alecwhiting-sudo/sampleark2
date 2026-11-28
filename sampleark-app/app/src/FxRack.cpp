@@ -11,8 +11,10 @@ const FxInfo& fxInfo (FxType t)
         { "Distortion",  {{"drive","Drive",0.55f},{"tone","Tone",0.5f},{"mix","Mix",0.7f}}, true },
         { "Bitcrush",    {{"bits","Bits",0.45f},{"rate","Rate",0.5f},{"mix","Mix",0.6f}}, true },
         { "Compression", {{"thr","Thresh",0.45f},{"ratio","Ratio",0.5f},{"atk","Attack",0.3f},{"rel","Release",0.5f},{"makeup","Makeup",0.25f}}, true },
-        lfo::withLfo ({ "Delay", {{"time","Time",0.4f},{"fb","Feedbk",0.45f},{"lp","LP",0.7f},{"hp","HP",0.15f},{"mix","Mix",0.3f},{"sync","Sync",0.0f,{"Free","1/4","1/8","1/8.","1/16"}},{"mode","Mode",0.0f,{"Mono","Ping","Mid"}}}, true },
-                      { 0, 1, 2, 3, 4 }),   // LFO -> Time / Feedbk / LP / HP / Mix
+        lfo::withLfo ({ "Delay", {{"time","Time",0.4f},{"fb","Feedbk",0.45f},{"lp","LP",0.7f},{"hp","HP",0.15f},{"mix","Mix",0.3f},{"sync","Sync",0.0f,{"Free","1/4","1/8","1/8.","1/16"}},{"mode","Mode",0.0f,{"Mono","Ping","Mid"}},
+                                  {"change","Change",0.0f,{"Auto","Cut","Tape","Pitch","Spill"}},{"slew","Slew",0.05f}}, true },
+                      { 0, 1, 2, 3, 4 }),   // LFO -> Time / Feedbk / LP / HP / Mix (Slew only acts
+                                             // while Time moves, so it isn't an LFO target)
         { "Reverb",      {{"size","Size",0.6f},{"decay","Decay",0.5f},{"mix","Mix",0.28f}}, true },
         { "Filter",      {{"cut","Cutoff",0.66f},{"res","Reso",0.42f},{"env","Env",0.0f},{"type","Type",0.0f,{"LP","BP","HP"}},{"mix","Mix",1.0f}}, true },
         { "Limiter",     {{"ceil","Ceiling",0.85f},{"rel","Release",0.4f},{"makeup","Makeup",0.0f}}, true },
@@ -198,6 +200,8 @@ int delayModulatedSyncIndex (int baseSync, double dev)
     return delaySyncIndexForRank (juce::jlimit (0, kDelaySyncSteps - 1, baseRank + steps));
 }
 
+double delaySlewMs (float v) { const double c = juce::jlimit (0.0f, 1.0f, v); return 2000.0 * c * c; }   // 0 .. 2 s
+
 double delaySyncBeats (int sync)
 {
     return (sync == 1) ? 1.0 : (sync == 2) ? 0.5 : (sync == 3) ? 0.75 : 0.25;
@@ -317,40 +321,89 @@ struct BitcrushProc : Proc
     }
 };
 
+// Delay. What happens to audio ALREADY in the loop when modulation (LFO / transformers) moves
+// the time is the CHANGE param:
+//   Auto   synced -> Cut, free -> a ~5 ms Tape glide (the original behaviour, bit-exact)
+//   Cut    the read tap jumps to the new time with a crossfade (SLEW, min 2 ms): repeats change
+//          rhythm at once and keep their pitch
+//   Tape   the read tap glides to the new time (SLEW): the loop bends in pitch while it moves,
+//          then settles back to normal pitch
+//   Pitch  varispeed tape: the loop is a fixed length of "tape" whose speed sets the time, so
+//          what is already in it is REPITCHED by the time ratio and keeps that pitch as it
+//          repeats (1/8 -> 1/16 = an octave up); new input is recorded and played at the same
+//          speed, so it comes out at normal pitch. SLEW ramps the speed.
+//   Spill  the old echoes ring out at the old time while new input repeats at the new time
+//          (up to 4 overlapping delay voices; the oldest is reused)
+// The set time (knob / sync) is fixed for a render; CHANGE only matters while modulated.
 struct DelayProc : Proc
 {
-    // The line is sized for the longest modulated time; the read tap sits `dly` samples behind
-    // the write head. Unmodulated, dly is exactly the base time (an integer), so the output is
-    // identical to a fixed-length ring.
-    //   Free:   Time modulation (LFO / transformers) glides the tap in octaves around the knob —
-    //           the tape-style pitch bend.
-    //   Synced: Time modulation STEPS between the synced divisions (1/16 .. 1/4) and each step
-    //           crossfades from the old tap to the new one, so it stays in time and never bends.
     static constexpr double kMaxOctaves = 2.0;   // free Time swings up to 2 octaves (x4)
-    double sr = 44100.0, beatSec = 0.5, baseTime = 0.4, dly = 1.0, dlyA = 0.0, dlyFrom = 1.0;
-    int cap = 2, ds = 1, wpL = 0, wpR = 0, syncIdx = 0, xfLeft = 0, xfLen = 1;
-    std::vector<float> lineL, lineR;
-    double l1L=0,l2L=0,h1L=0,h2L=0, l1R=0,l2R=0,h1R=0,h2R=0;
+    static constexpr int    kVoices = 4;
+    enum Change { chAuto = 0, chCut, chTape, chPitch, chSpill };
+
+    struct Voice
+    {
+        std::vector<float> L, R;
+        double l1L=0,l2L=0,h1L=0,h2L=0, l1R=0,l2R=0,h1R=0,h2R=0;   // LP/HP in the feedback path
+        double D = 1.0, Dfrom = 1.0;           // read distance (samples); crossfade source
+        int    xf = 0;                         // crossfade samples left
+        long long fresh = (1LL << 60);         // samples written since (re)start: older reads are silent
+        float  in = 1.0f, inStep = 0.0f;       // input gain (Spill fades a retired voice's input out)
+        bool   used = false;
+        long long retiredAt = -1;
+    };
+
+    double sr = 44100.0, beatSec = 0.5, baseTime = 0.4, glideA = 0.0, autoA = 0.0, slewMs = 5.0;
+    int cap = 2, ds = 1, wp = 0, syncIdx = 0, xfLen = 1, autoXf = 1, change = chAuto, active = 0;
+    long long clock = 0;
+    Voice v[kVoices];
+
+    // Pitch (varispeed): fractional tape write head, speed and anti-alias filters
+    double tapeW = 0.0, speed = 1.0, speedTarget = 1.0, speedA = 0.0;
+    float  lastWL = 0.0f, lastWR = 0.0f;
+    double aaR[4] = {0,0,0,0}, aaW[4] = {0,0,0,0};   // (ic1,ic2) x L/R: read-side and write-side LP
+
+    // per-block filter coefficients
+    double kQ = 1.0 / 1.3, a1L=0,a2L=0,a3L=0, a1H=0,a2H=0,a3H=0;
+    bool lpA = false, hpA = false;
+
     void prepare (double s, double tempo, const std::vector<float>& base) override
     {
         sr = s;
         baseTime = base.empty() ? 0.4 : base[0];
         syncIdx  = (int) std::round (base.size() > 5 ? base[5] : 0.0f);
+        change   = juce::jlimit (0, (int) chSpill, (int) std::round (base.size() > 7 ? base[7] : 0.0f));
+        slewMs   = sa::delaySlewMs (base.size() > 8 ? base[8] : 0.05f);
         beatSec  = 60.0 / juce::jmax (1.0, tempo);
         ds  = juce::jmax (1, (int) (sa::delayTimeSeconds (base, tempo) * sr));
-        dly = dlyFrom = (double) ds;
-        xfLeft = 0;
-        xfLen  = juce::jmax (1, (int) (0.010 * sr));             // 10 ms crossfade per synced step
-        dlyA = 1.0 - std::exp (-1.0 / (0.005 * sr));            // ~5 ms glide between block targets
-        // Free: up to 2 octaves up. Synced: up to 1/4 from 1/16 — also x4.
-        cap = (int) std::ceil (ds * std::pow (2.0, kMaxOctaves)) + 4;
-        lineL.assign ((size_t) cap, 0.0f); lineR.assign ((size_t) cap, 0.0f);
-        wpL = wpR = 0; l1L=l2L=h1L=h2L=l1R=l2R=h1R=h2R=0.0;
+        autoXf = juce::jmax (1, (int) (0.010 * sr));                     // Auto/synced: 10 ms crossfade
+        autoA  = 1.0 - std::exp (-1.0 / (0.005 * sr));                   // Auto/free: ~5 ms glide
+        setSlew (slewMs);
+        cap = (int) std::ceil (ds * std::pow (2.0, kMaxOctaves)) + 4;   // free x4 / synced 1/16 -> 1/4
+        const int voices = (change == chSpill) ? kVoices : 1;
+        for (int i = 0; i < kVoices; ++i)
+        {
+            v[i] = Voice();
+            if (i < voices) { v[i].L.assign ((size_t) cap, 0.0f); v[i].R.assign ((size_t) cap, 0.0f); }
+        }
+        v[0].used = true; v[0].D = v[0].Dfrom = (double) ds;
+        active = 0; wp = 0; clock = 0;
+        tapeW = 0.0; speed = speedTarget = 1.0; lastWL = lastWR = 0.0f;
+        for (int i = 0; i < 4; ++i) aaR[i] = aaW[i] = 0.0;
     }
-    // Fractional read `d` samples behind write position `wp`.
-    float tap (const std::vector<float>& line, int wp, double d) const
+
+    void setSlew (double ms)
     {
-        double rp = (double) wp - d;
+        slewMs = ms;
+        xfLen  = juce::jmax (1, (int) (juce::jmax (2.0, ms) * 0.001 * sr));          // Cut crossfade
+        glideA = 1.0 - std::exp (-1.0 / (juce::jmax (1.0, ms) * 0.001 * sr));       // Tape glide
+        speedA = glideA;                                                              // Pitch speed ramp
+    }
+
+    // Fractional read `d` samples behind write position `w` in a line of length cap.
+    float tap (const std::vector<float>& line, int w, double d) const
+    {
+        double rp = (double) w - d;
         while (rp < 0.0) rp += cap;
         const int i0 = (int) rp;
         const float fr = (float) (rp - i0);
@@ -358,29 +411,73 @@ struct DelayProc : Proc
         if (fr == 0.0f) return a;
         return a + fr * (line[(size_t) ((i0 + 1) % cap)] - a);
     }
-    // Read through any synced-step crossfade in progress (xf = samples of fade left).
-    float read (const std::vector<float>& line, int wp, double d, int xf) const
+    // Voice read: silent beyond what it has written since (re)start, crossfading after a Cut.
+    float readVoice (const Voice& vo, const std::vector<float>& line) const
     {
-        const float now = tap (line, wp, d);
-        if (xf <= 0) return now;
-        const float old = (float) xf / (float) xfLen;            // weight of the previous tap
-        return now + old * (tap (line, wp, dlyFrom) - now);
+        const float now = vo.D <= (double) vo.fresh ? tap (line, wp, vo.D) : 0.0f;
+        if (vo.xf <= 0) return now;
+        const float old = (float) vo.xf / (float) (change == chAuto ? autoXf : xfLen);
+        const float prev = vo.Dfrom <= (double) vo.fresh ? tap (line, wp, vo.Dfrom) : 0.0f;
+        return now + old * (prev - now);
     }
+    // Tape read at a fractional tape position.
+    float tapeRead (const std::vector<float>& line, double pos) const
+    {
+        while (pos < 0.0) pos += cap;
+        while (pos >= cap) pos -= cap;
+        const int i0 = (int) pos;
+        const float fr = (float) (pos - i0);
+        const float a = line[(size_t) i0];
+        return a + fr * (line[(size_t) ((i0 + 1) % cap)] - a);
+    }
+
+    double svf (double s, double& l1, double& l2, double& h1, double& h2) const
+    {
+        if (lpA) { const double v3=s-l2, v1=a1L*l1+a2L*v3, v2=l2+a2L*l1+a3L*v3; l1=2*v1-l1; l2=2*v2-l2; s=v2; }
+        if (hpA) { const double w3=s-h2, w1=a1H*h1+a2H*w3, w2=h2+a2H*h1+a3H*w3; h1=2*w1-h1; h2=2*w2-h2; s=s-kQ*w1-w2; }
+        return s;
+    }
+    // 2-pole low-pass (TPT SVF, Q 0.7) for varispeed anti-aliasing.
+    static float lp2 (float x, double g, double& ic1, double& ic2)
+    {
+        const double k = 1.414, a1 = 1.0 / (1.0 + g * (g + k)), a2 = g * a1, a3 = g * a2;
+        const double v3 = x - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
+        ic1 = 2.0 * v1 - ic1; ic2 = 2.0 * v2 - ic2;
+        return (float) v2;
+    }
+
+    // The read distance this block's modulation asks for (samples).
+    double targetDelay (const std::vector<float>& p) const
+    {
+        const double dev = juce::jlimit (-1.0, 1.0, (double) (p.empty() ? baseTime : p[0]) - baseTime);
+        if (syncIdx > 0)
+        {
+            const int idx = sa::delayModulatedSyncIndex (syncIdx, dev);
+            const double t = (idx == syncIdx) ? (double) ds : (double) (int) (sa::delaySyncBeats (idx) * beatSec * sr);
+            return juce::jlimit (1.0, (double) cap - 2.0, t);
+        }
+        return juce::jlimit (1.0, (double) cap - 2.0, ds * std::pow (2.0, dev * kMaxOctaves));
+    }
+
+    void startSpillVoice (double D)
+    {
+        int pick = -1; long long oldest = (1LL << 62);
+        for (int i = 0; i < kVoices; ++i)
+            if (i != active && ! v[i].used) { pick = i; break; }
+        if (pick < 0)
+            for (int i = 0; i < kVoices; ++i)
+                if (i != active && v[i].retiredAt < oldest) { oldest = v[i].retiredAt; pick = i; }
+        auto& old = v[active];
+        old.inStep = -1.0f / (float) autoXf; old.retiredAt = clock;       // stop feeding it (10 ms)
+        auto& nv = v[pick];
+        nv.l1L=nv.l2L=nv.h1L=nv.h2L=nv.l1R=nv.l2R=nv.h1R=nv.h2R=0.0;
+        nv.D = nv.Dfrom = D; nv.xf = 0; nv.fresh = 0; nv.used = true; nv.retiredAt = -1;
+        nv.in = 0.0f; nv.inStep = 1.0f / (float) autoXf;
+        active = pick;
+    }
+
     void process (juce::AudioBuffer<float>& buf, int start, int num, const std::vector<float>& p) override
     {
-        // How far modulation has pushed p[0] away from the knob (0 when unmodulated).
-        const double dev = juce::jlimit (-1.0, 1.0, (double) (p.empty() ? baseTime : p[0]) - baseTime);
-        const bool synced = syncIdx > 0;
-        double dlyTarget = dly;
-        if (synced)
-        {
-            const int idx  = sa::delayModulatedSyncIndex (syncIdx, dev);
-            const double t = (idx == syncIdx) ? (double) ds : (double) (int) (sa::delaySyncBeats (idx) * beatSec * sr);
-            dlyTarget = juce::jlimit (1.0, (double) cap - 2.0, t);
-            if (dlyTarget != dly) { dlyFrom = dly; dly = dlyTarget; xfLeft = xfLen; }   // step + crossfade
-        }
-        else
-            dlyTarget = juce::jlimit (1.0, (double) cap - 2.0, ds * std::pow (2.0, dev * kMaxOctaves));
         const float fb  = juce::jlimit (0.0f, 1.0f, p[1]) * 0.95f;
         const float lp  = juce::jlimit (0.0f, 1.0f, p.size() > 2 ? p[2] : 1.0f);
         const float hp  = juce::jlimit (0.0f, 1.0f, p.size() > 3 ? p[3] : 0.0f);
@@ -389,57 +486,130 @@ struct DelayProc : Proc
         const double pi = juce::MathConstants<double>::pi;
         const double lpFc = juce::jlimit (20.0, sr * 0.45, 20.0 * std::pow (1000.0, (double) lp));
         const double hpFc = juce::jlimit (20.0, sr * 0.45, 20.0 * std::pow (500.0,  (double) hp));
-        const double kQ = 1.0 / 1.3;
-        const double gL = std::tan (pi * lpFc / sr), a1L = 1.0/(1.0+gL*(gL+kQ)), a2L = gL*a1L, a3L = gL*a2L;
-        const double gH = std::tan (pi * hpFc / sr), a1H = 1.0/(1.0+gH*(gH+kQ)), a2H = gH*a1H, a3H = gH*a2H;
-        const bool lpA = (lp < 0.999f), hpA = (hp > 0.001f);
-        auto svf = [&] (double s, double& l1, double& l2, double& h1, double& h2)
-        {
-            if (lpA) { const double v3=s-l2, v1=a1L*l1+a2L*v3, v2=l2+a2L*l1+a3L*v3; l1=2*v1-l1; l2=2*v2-l2; s=v2; }
-            if (hpA) { const double w3=s-h2, w1=a1H*h1+a2H*w3, w2=h2+a2H*h1+a3H*w3; h1=2*w1-h1; h2=2*w2-h2; s=s-kQ*w1-w2; }
-            return s;
-        };
+        { const double g = std::tan (pi * lpFc / sr); a1L = 1.0/(1.0+g*(g+kQ)); a2L = g*a1L; a3L = g*a2L; }
+        { const double g = std::tan (pi * hpFc / sr); a1H = 1.0/(1.0+g*(g+kQ)); a2H = g*a1H; a3H = g*a2H; }
+        lpA = (lp < 0.999f); hpA = (hp > 0.001f);
+        setSlew (sa::delaySlewMs (p.size() > 8 ? p[8] : 0.05f));      // transformers may move it
 
-        if (mode == 0 || buf.getNumChannels() < 2)
+        // ---- how this block's target time is reached
+        const double target = targetDelay (p);
+        const bool synced = syncIdx > 0;
+        int eff = change;
+        if (eff == chAuto) eff = synced ? chCut : chTape;
+        const bool autoMode = (change == chAuto);
+        auto& av = v[active];
+        if (clock == 0)
         {
-            for (int ch = 0; ch < buf.getNumChannels() && ch < 2; ++ch)
-            {
-                auto* d = buf.getWritePointer (ch);
-                auto& line = (ch == 0) ? lineL : lineR;
-                int& wp = (ch == 0) ? wpL : wpR;
-                double& L1 = (ch==0)?l1L:l1R; double& L2 = (ch==0)?l2L:l2R;
-                double& H1 = (ch==0)?h1L:h1R; double& H2 = (ch==0)?h2L:h2R;
-                double D = dly; int xf = xfLeft;
-                for (int n = start; n < start + num; ++n)
-                {
-                    if (! synced) D += dlyA * (dlyTarget - D);
-                    const float x = d[n];
-                    const float f = (float) svf (read (line, wp, D, xf), L1, L2, H1, H2);
-                    if (xf > 0) --xf;
-                    d[n] = x * (1.0f - mix) + f * mix;
-                    line[(size_t) wp] = std::tanh (x + f * fb);
-                    wp = (wp + 1) % cap;
-                }
-                if (ch == juce::jmin (buf.getNumChannels(), 2) - 1) { dly = D; xfLeft = xf; }
-            }
-            return;
+            // Where the modulation starts is not a change: begin the render already there.
+            av.D = av.Dfrom = target;
+            speed = speedTarget = juce::jlimit (0.25, 4.0, (double) ds / target);
         }
+        if (eff == chCut && std::abs (target - av.D) > 0.5)
+        { av.Dfrom = av.D; av.D = target; av.xf = autoMode ? autoXf : xfLen; }
+        if (eff == chSpill && std::abs (target - av.D) > 0.03 * av.D)
+            startSpillVoice (target);
+        if (eff == chPitch) speedTarget = juce::jlimit (0.25, 4.0, (double) ds / target);
+        const double gA = autoMode ? autoA : glideA;
 
+        const bool stereo = buf.getNumChannels() >= 2;
+        const bool ping = stereo && mode != 0;
         const float width = (mode == 1) ? 1.0f : 0.35f;
-        auto* dL = buf.getWritePointer (0);
-        auto* dR = buf.getWritePointer (1);
+        auto* d0 = buf.getWritePointer (0);
+        auto* d1 = stereo ? buf.getWritePointer (1) : nullptr;
+
+        // anti-alias corner for varispeed (per block, from the target speed)
+        const double aaG = std::tan (pi * juce::jlimit (20.0, sr * 0.45, sr * 0.45 * juce::jmin (1.0, 1.0 / juce::jmax (0.25, speed))) / sr);
+        const double aaWG = std::tan (pi * juce::jlimit (20.0, sr * 0.45, sr * 0.45 * juce::jmin (1.0, speed)) / sr);
+
         for (int n = start; n < start + num; ++n)
         {
-            if (! synced) dly += dlyA * (dlyTarget - dly);
-            const float inL = dL[n], inR = dR[n], monoIn = (inL + inR) * 0.5f;
-            const float fL = (float) svf (read (lineL, wpL, dly, xfLeft), l1L, l2L, h1L, h2L);
-            const float fR = (float) svf (read (lineR, wpL, dly, xfLeft), l1R, l2R, h1R, h2R);
-            if (xfLeft > 0) --xfLeft;
-            lineL[(size_t) wpL] = std::tanh (monoIn + fR * fb);
-            lineR[(size_t) wpL] = std::tanh (fL * fb);
-            dL[n] = inL * (1.0f - mix) + (fL * (0.5f + 0.5f * width) + fR * (0.5f - 0.5f * width)) * mix;
-            dR[n] = inR * (1.0f - mix) + (fR * (0.5f + 0.5f * width) + fL * (0.5f - 0.5f * width)) * mix;
-            wpL = (wpL + 1) % cap;
+            const float x0 = d0[n], x1 = stereo ? d1[n] : 0.0f;
+            const float monoIn = (x0 + x1) * 0.5f;
+            float wet0 = 0.0f, wet1 = 0.0f;
+
+            if (eff == chPitch)
+            {
+                // ---- varispeed tape: read (ds tape-samples behind), then record at the new speed
+                speed += speedA * (speedTarget - speed);
+                auto& vo = v[0];
+                const double rp = tapeW + speed - (double) ds;
+                float rL = tapeRead (vo.L, rp), rR = stereo ? tapeRead (vo.R, rp) : 0.0f;
+                if (speed > 1.001) { rL = lp2 (rL, aaG, aaR[0], aaR[1]); if (stereo) rR = lp2 (rR, aaG, aaR[2], aaR[3]); }
+                float wL, wR;
+                if (! ping)
+                {
+                    const float fL = (float) svf (rL, vo.l1L, vo.l2L, vo.h1L, vo.h2L);
+                    wet0 = fL; wL = std::tanh (x0 + fL * fb);
+                    float fR = 0.0f;
+                    if (stereo) { fR = (float) svf (rR, vo.l1R, vo.l2R, vo.h1R, vo.h2R); wet1 = fR; }
+                    wR = std::tanh (x1 + fR * fb);
+                }
+                else
+                {
+                    const float fL = (float) svf (rL, vo.l1L, vo.l2L, vo.h1L, vo.h2L);
+                    const float fR = (float) svf (rR, vo.l1R, vo.l2R, vo.h1R, vo.h2R);
+                    wL = std::tanh (monoIn + fR * fb);
+                    wR = std::tanh (fL * fb);
+                    wet0 = fL * (0.5f + 0.5f * width) + fR * (0.5f - 0.5f * width);
+                    wet1 = fR * (0.5f + 0.5f * width) + fL * (0.5f - 0.5f * width);
+                }
+                if (speed < 0.999) { wL = lp2 (wL, aaWG, aaW[0], aaW[1]); wR = lp2 (wR, aaWG, aaW[2], aaW[3]); }
+                // write every tape cell the head passes this sample, interpolating the input
+                const double newW = tapeW + speed;
+                for (double k = std::floor (tapeW) + 1.0; k <= newW; k += 1.0)
+                {
+                    const float fr = (float) ((k - tapeW) / speed);
+                    int ki = (int) std::fmod (k, (double) cap);
+                    vo.L[(size_t) ki] = lastWL + fr * (wL - lastWL);
+                    vo.R[(size_t) ki] = lastWR + fr * (wR - lastWR);
+                }
+                lastWL = wL; lastWR = wR;
+                tapeW = newW;
+                if (tapeW >= cap * 64.0) tapeW -= cap * 32.0;           // keep it small; cap-aligned
+            }
+            else
+            {
+                for (int i = 0; i < kVoices; ++i)
+                {
+                    auto& vo = v[i];
+                    if (! vo.used) continue;
+                    if (eff == chTape) vo.D += gA * (target - vo.D);
+                    const float in = vo.in;
+                    if (! ping)
+                    {
+                        const float fL = (float) svf (readVoice (vo, vo.L), vo.l1L, vo.l2L, vo.h1L, vo.h2L);
+                        wet0 += fL;
+                        vo.L[(size_t) wp] = std::tanh (x0 * in + fL * fb);
+                        if (stereo)
+                        {
+                            const float fR = (float) svf (readVoice (vo, vo.R), vo.l1R, vo.l2R, vo.h1R, vo.h2R);
+                            wet1 += fR;
+                            vo.R[(size_t) wp] = std::tanh (x1 * in + fR * fb);
+                        }
+                    }
+                    else
+                    {
+                        const float fL = (float) svf (readVoice (vo, vo.L), vo.l1L, vo.l2L, vo.h1L, vo.h2L);
+                        const float fR = (float) svf (readVoice (vo, vo.R), vo.l1R, vo.l2R, vo.h1R, vo.h2R);
+                        vo.L[(size_t) wp] = std::tanh (monoIn * in + fR * fb);
+                        vo.R[(size_t) wp] = std::tanh (fL * fb);
+                        wet0 += fL * (0.5f + 0.5f * width) + fR * (0.5f - 0.5f * width);
+                        wet1 += fR * (0.5f + 0.5f * width) + fL * (0.5f - 0.5f * width);
+                    }
+                    if (vo.xf > 0) --vo.xf;
+                    if (vo.inStep != 0.0f)
+                    {
+                        vo.in = juce::jlimit (0.0f, 1.0f, vo.in + vo.inStep);
+                        if (vo.in <= 0.0f || vo.in >= 1.0f) vo.inStep = 0.0f;
+                    }
+                    if (vo.fresh < (1LL << 60)) ++vo.fresh;
+                }
+                wp = (wp + 1) % cap;
+            }
+
+            d0[n] = x0 * (1.0f - mix) + wet0 * mix;
+            if (stereo) d1[n] = x1 * (1.0f - mix) + wet1 * mix;
+            ++clock;
         }
     }
 };

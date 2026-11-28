@@ -85,6 +85,8 @@ double delaySyncBeats (int syncIndex);        // length in quarter-note beats
 // one division per 1/6 of the knob's range, so even a shallow LFO flicks between neighbours
 // and full depth reaches every division from any starting one.
 int    delayModulatedSyncIndex (int baseSyncIndex, double dev);
+// Delay SLEW knob -> ms (0 .. 2000, squared so the short end is fine-grained; default ~5 ms).
+double delaySlewMs (float slew01);
 
 struct FxSlot
 {
