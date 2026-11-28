@@ -10,8 +10,8 @@
 // Processes a buffer offline (the prepped one-shot) — same code drives preview and export.
 namespace sa
 {
-enum class FxType { Distortion, Bitcrush, Compression, Delay, Reverb, Filter, Limiter, Autopan };
-constexpr int kNumSlots = 8;
+enum class FxType { Distortion, Bitcrush, Compression, Delay, Reverb, Filter, Limiter, Autopan, Ducker, Lfo, Throws, Mod };
+constexpr int kNumSlots = 12;
 
 // Longest tail we will ever compute or publish. Bounds the render window, the retained-tail
 // buffer and any manually requested length.
@@ -56,10 +56,6 @@ struct FxInfo
     const char* name;
     std::vector<FxParam> params;
     bool implemented;   // has real DSP yet
-    // Assignable LFO (FxLfo.h): params from lfoBase on belong to it; lfoTargets are the param
-    // indices it may move. -1 = no LFO.
-    int lfoBase = -1;
-    std::vector<int> lfoTargets = {};
 };
 
 const FxInfo& fxInfo (FxType);
@@ -69,6 +65,24 @@ const FxInfo& fxInfo (FxType);
 // (4, 5, 6, 8, 10, 12, 16, 20). Between notches the ratio interpolates, so modulation and
 // mutation stay smooth; the knob itself snaps to the notches.
 constexpr int kCompRatioNotches = 15;
+// Ducker (tempo "sidechain"): Depth knob -> dip in dB (0 .. -36, full = mute), Release knob
+// -> slew back up (20 ms .. 2 s), Every seg -> beats between hits, and the recovery curve.
+double duckerDepthDb (float depth);
+double duckerFloorGain (float depth);
+double duckerReleaseSeconds (float rel01);
+double duckerEveryBeats (float everySeg);
+double duckerHoldSeconds (float hold01);       // stays fully down this long after each hit (0 .. 1 s)
+double duckerGain (double secondsSinceHit, float depth01, double holdSec, double relSec);   // linear gain
+
+// Mod FX (chorus / flange / short delay). Mode 0 Chorus, 1 Flange, 2 Delay; each knob is scaled to
+// that mode's usual range, so the same knob position is a sensible setting in every mode.
+enum { kModChorus = 0, kModFlange, kModDelay };
+double modRateHz   (int mode, float rate01);    // internal sweep rate
+double modTimeMs   (int mode, float time01);    // base delay
+double modDepthMs  (int mode, float depth01);   // sweep width above the base
+double modFeedback (int mode, float fb01);      // 0 .. <1
+
+double compInputDb (float norm);               // Compression Input knob: -10 .. +10 dB (centre = 0)
 double compRatio (float norm);                 // 0..1 knob -> ratio (1..20)
 float  compRatioSnap (float norm);             // nearest notch, as a 0..1 knob value
 

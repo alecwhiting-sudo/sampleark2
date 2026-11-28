@@ -7,16 +7,16 @@
 
 namespace sa
 {
-// The LFO section of an effect's controls: RATE + DEPTH knobs, a preview of the wave as it will
-// move the target, and TO / SHAPE / SYNC / POLAR rows. Talks to the slot only through the three
-// callbacks, so it drops into any effect editor whose FxInfo has an LFO (see FxLfo.h).
+// The LFO effect's controls: RATE + DEPTH knobs, a preview of the wave as it will move the
+// target, and TO (effect) / PARAM / SHAPE / SYNC / POLAR rows. PARAM relabels for the chosen
+// effect. Talks to the slot only through the callbacks.
 class LfoEditor : public juce::Component
 {
 public:
-    LfoEditor (const FxInfo& info,
-               std::function<std::vector<float>()> getParams,   // the slot's current params
+    LfoEditor (std::function<std::vector<float>()> getParams,   // the LFO slot's current params
                std::function<void(int, float)> setParam,        // (param index, value) -> engine
-               std::function<double()> tempoBpm);
+               std::function<double()> tempoBpm,
+               std::function<bool(FxType)> isEffectOn);          // is the target effect switched on?
 
     void refresh();                        // sync knobs + button looks to the slot
     static int preferredHeight();
@@ -26,13 +26,14 @@ public:
 private:
     struct Group { int param; juce::String label; juce::OwnedArray<FlatButton> buttons; };
 
-    const FxInfo& info;
     std::function<std::vector<float>()> get;
     std::function<void(int, float)> set;
     std::function<double()> tempo;
+    std::function<bool(FxType)> effectOn;
 
     Knob rateK { "Rate" }, depthK { "Depth" };
     std::vector<std::unique_ptr<Group>> groups;
     juce::Rectangle<int> previewArea;
+    int shownParams = -1;                  // PARAM buttons currently laid out
 };
 }

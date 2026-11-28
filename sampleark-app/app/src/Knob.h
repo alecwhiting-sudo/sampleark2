@@ -21,6 +21,14 @@ public:
         repaint();
     }
     float getValue() const noexcept { return value; }
+    // Where modulation (LFO / transformer) has the param right now, or < 0 for none. While set,
+    // the pointer, arc and readout follow it and a tick on the rim marks the set value.
+    void setLive (float v)
+    {
+        const float nv = v < 0.0f ? -1.0f : juce::jlimit (0.0f, 1.0f, v);
+        if (std::abs (nv - live) > 1.0e-5f) { live = nv; repaint(); }
+    }
+    bool isLive() const noexcept { return live >= 0.0f; }
     void setDefault (float d)       { defaultValue = d; }
     void setCore (bool c)           { core = c; repaint(); }
     void setLabel (juce::String l)  { label = std::move (l); repaint(); }
@@ -93,13 +101,15 @@ public:
 
         const float a0 = juce::degreesToRadians (-135.0f);
         const float a1 = juce::degreesToRadians (135.0f);
-        const float av = a0 + value * (a1 - a0);
+        const bool showLive = live >= 0.0f && ! dragging;
+        const float shown = showLive ? live : value;
+        const float av = a0 + shown * (a1 - a0);
         const float rad = dial.getWidth() * 0.5f;
 
         juce::Path arc;
         arc.addCentredArc (dial.getCentreX(), dial.getCentreY(), rad - 2.0f, rad - 2.0f,
                            0.0f, a0, av, true);
-        g.setColour (core ? colour::accent : juce::Colour (0xff8a847c));
+        g.setColour (showLive ? colour::accentLight : core ? colour::accent : juce::Colour (0xff8a847c));
         g.strokePath (arc, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved,
                                                  juce::PathStrokeType::rounded));
 
@@ -107,6 +117,13 @@ public:
         const float iy = dial.getCentreY() - std::cos (av) * (rad - 5.0f);
         g.setColour (colour::ink);
         g.drawLine (dial.getCentreX(), dial.getCentreY(), ix, iy, 2.0f);
+        if (showLive)   // the set value: a tick just outside the rim
+        {
+            const float ab = a0 + value * (a1 - a0);
+            g.setColour (colour::ink.withAlpha (0.75f));
+            g.drawLine (dial.getCentreX() + std::sin (ab) * (rad + 1.0f), dial.getCentreY() - std::cos (ab) * (rad + 1.0f),
+                        dial.getCentreX() + std::sin (ab) * (rad + 5.0f), dial.getCentreY() - std::cos (ab) * (rad + 5.0f), 1.5f);
+        }
 
         g.setColour (core ? colour::accent : colour::faint);
         g.setFont (monoFont (8.0f));
@@ -119,9 +136,9 @@ public:
             g.fillRoundedRectangle (valR, 3.0f);
             g.setColour (colour::borderSubtle);
             g.drawRoundedRectangle (valR.reduced (0.5f), 3.0f, 1.0f);
-            g.setColour (core ? colour::accent : colour::ink);
+            g.setColour (showLive ? colour::accentLight : core ? colour::accent : colour::ink);
             g.setFont (monoFont (9.0f, true));
-            const juce::String vt = valueText ? valueText (value) : juce::String (juce::roundToInt (value * 100.0f));
+            const juce::String vt = valueText ? valueText (shown) : juce::String (juce::roundToInt (shown * 100.0f));
             g.drawText (vt, valR.toNearestInt(), juce::Justification::centred);
         }
         else
@@ -134,7 +151,7 @@ public:
         }
         else if (! showField && valueText && (hovering || dragging))   // hover/drag pill for plain knobs
         {
-            const juce::String vt = valueText (value);
+            const juce::String vt = valueText (shown);
             g.setFont (monoFont (8.5f, true));
             const float tw = juce::jmax (28.0f, g.getCurrentFont().getStringWidthFloat (vt) + 8.0f);
             juce::Rectangle<float> pill ((float) getWidth() * 0.5f - tw * 0.5f, dial.getY() - 5.0f, tw, 13.0f);
@@ -148,6 +165,7 @@ public:
 
 private:
     juce::String label;
+    float live = -1.0f;
     float value = 0.5f, defaultValue = 0.5f;
     bool core = true;
     bool inert = false;

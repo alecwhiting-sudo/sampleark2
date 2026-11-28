@@ -149,12 +149,63 @@ the sound first.
   - Drag the handle at the very left of a row (the "..." grip) up or down to
     reorder the chain.
 
-The eight effects are Distortion, Bitcrush, Compression, Delay, Reverb,
-Filter, Limiter and Autopan. All are real - none are placeholders.
+The effects are Distortion, Bitcrush, Compression, Delay, Reverb, Filter,
+Ducker, Limiter, Autopan and Mod FX, plus two that make no sound themselves:
+LFO (moves another effect's knob) and Throws (sends chosen steps of the bar
+into the Delay, Reverb or Mod FX). All are real - none are placeholders.
+
+Every effect starts switched off, so a freshly loaded sound is untouched -
+click an effect's LED to bring it in. Distortion and Bitcrush start on mild
+settings, and the LFO and Throws sit at the bottom of the chain.
+
+SEND AND MIX (Delay, Reverb, Mod FX)
+
+These three have both knobs, like an effect on a mixer send:
+
+  SEND    How much of the sound goes INTO the effect (100% by default).
+          Turning it down stops new sound going in, but whatever is already
+          echoing or reverberating rings on - so an LFO or Throws on Send
+          leaves tails instead of chopping them off.
+  MIX     Dry / wet balance of what you hear: 0% = dry only, 100% = the
+          effect only. Turning it down cuts the echoes / reverb at once.
 
 In the editor you can turn the knobs or drag directly on the graph, which
 moves the two most important parameters at once. Compression and Limiter also
 show output and gain-reduction meters.
+
+COMPRESSION: INPUT
+
+The first knob on the Compression effect turns the sound up or down by up to
+10 dB before it reaches the compressor. Turn it down to tame a hot sample
+before it hits the threshold; turn it up to push a quiet one harder into
+compression. The middle is 0 dB (no change). Makeup still sets the level
+coming out.
+
+DUCKER
+
+A tempo "sidechain" pump without a kick track. The Ducker dips the volume on
+a grid counted from the start of the sample, then lets it slide back up:
+
+  EVERY     Beat, 2 beats, Bar or 2 bars between dips.
+  DEPTH     How far it dips: 0 to -36 dB, all the way up = silent.
+  HOLD      How long it stays down after each beat: 0 to 1 s. It eases
+            gently off the bottom rather than sitting flat, then RELEASE
+            takes over. This is what makes it feel like a kick pushing the
+            mix out of the way.
+  RELEASE   How long it then takes to come back up: 20 ms to 2 s. If hold
+            plus release is longer than the gap between dips, the sound
+            never fully recovers.
+
+Each dip starts 6 ms before its beat, so the beat itself lands fully ducked
+and there's no click. It is off by default; switch it on with its LED. On
+the graph, drag left/right for Release and down for more Depth.
+
+DISTORTION: LEVEL
+
+Turning up Drive makes the sound louder as well as dirtier. Set LEVEL to
+MATCH and Distortion keeps its output at the same loudness as what goes in,
+so you hear the change in tone, not just a volume jump. OFF (the default)
+works as before. Variations never change this switch.
 
 TAIL (Delay and Reverb only)
 
@@ -177,16 +228,75 @@ ON / OFF
 The button at the left of every effect's header switches that effect on or
 off. It is the same switch as the circle in its FX RACK row.
 
-DELAY: TIME, LFO AND CHANGE
+LFO
+
+The LFO is its own effect in the FX RACK (the last row). Switch it on with its
+LED and drag it anywhere in the chain - where it sits doesn't change anything,
+because it makes no sound itself: it moves one knob of another effect.
+
+  TO      Which effect: Delay, Filter, Reverb, Bitcrush, Autopan or Mod FX.
+  PARAM   Which of its knobs. Delay: Time, Feedbk, LP, HP, Send, Mix.
+          Filter: Cutoff, Reso, Env, Mix. Reverb: Send, Mix. Bitcrush: Bits,
+          Rate, Mix. Autopan: Rate, Depth, Phase. Mod FX: Rate, Depth, Time,
+          Feedbk, Send, Mix. (Send keeps tails ringing; Mix cuts them.)
+  SHAPE   Sine, Tri, Saw, Ramp, Sqr, S&H (random steps), Drift (smooth random).
+  SYNC    Free (use RATE) or locked to the tempo, 4 bars down to 1/16.
+  POLAR   +/- around the knob, Up only, or Down only.
+  DEPTH   How far it moves the knob. 0 = off.
+
+The effect it's pointed at has to be switched on too - the LFO's header says
+so if it isn't. On the graph, drag up/down for Depth and left/right for Rate.
+Variations can change how the LFO moves, but never what it's pointed at.
+
+THROWS
+
+A "throw" sends one hit into an effect - the classic dub delay on the snare.
+Throws is its own row in the FX RACK; switch it on with its LED.
+
+  TO       Delay, Reverb or Mod FX.
+  STEPS    16 buttons, one per 1/16 of the bar (grouped in four beats),
+           counted from the start of the sample at the current tempo and
+           repeating every bar. Lit steps are thrown. Steps 5 and 13 (beats 2
+           and 4) start lit.
+  SEND     How much goes into the effect on a lit step.
+  LOW      How much goes in on every other step. 0 (the default) = nothing.
+
+Throws plays the effect's own SEND knob: lit steps set it to SEND, the rest
+to LOW - while playing you'll see that knob jump up on each throw and drop
+back. Only what goes in is switched, so a throw's echoes or reverb ring on
+after its step ends. The effect's MIX still sets how loud the echoes are
+against the dry sound. The effect has to be on too. While playing, the step under the
+playhead is outlined.
+
+MOD FX: CHORUS, FLANGE, DELAY
+
+One modulated-delay effect with three modes. Each mode scales the knobs to its
+own usual range, so the defaults are a classic sound in every mode:
+
+  Chorus   7-30 ms, gentle sweep, a little feedback. Thickens and widens.
+  Flange   0.3-6 ms with strong feedback: the jet / comb sweep.
+  Delay    40-300 ms slapback or doubler, a slight wobble, darker repeats.
+
+  RATE     Speed of the sweep (Hz).      DEPTH    How wide it sweeps (ms).
+  TIME     The base delay (ms).          FEEDBK   How much feeds back (%).
+  SEND     How much goes in.             MIX      Dry / wet balance.
+
+The right channel sweeps a quarter-cycle ahead of the left, for width. The
+LFO can move any of its knobs, and Throws can send into it.
+
+DELAY: TIME AND CHANGE
+
+While the sound plays, any knob the LFO (or a transformer) is moving turns
+bright and moves with it, and its readout shows the value right now - Time
+shows the delay actually sounding, in ms. A small tick on the rim marks where
+you set the knob; when you stop, it snaps back there. Grab the knob and it
+shows the set value again while you drag.
 
 Time reads in ms. With Sync set to a note value, the Time knob (and dragging
 across the graph) clicks between 1/16, 1/8, 1/8. and 1/4 instead.
 
-The LFO section (Delay for now) moves one knob - TO: Time, Feedbk, LP, HP or
-Mix - with a SHAPE (Sine, Tri, Saw, Ramp, Sqr, S&H random steps, Drift smooth
-random), a RATE or a SYNC to the bar, and POLAR (+/- around the knob, Up only,
-Down only). DEPTH 0 = off. On a synced delay an LFO on Time flicks between the
-note values; while playing, the one sounding is ringed and named in the header.
+On a synced delay, an LFO on Time flicks between the note values; while
+playing, the one sounding is ringed and named in the header.
 
 CHANGE decides what happens to the echoes already in the delay when its time
 moves (by the LFO or a transformer):

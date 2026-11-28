@@ -5,6 +5,8 @@ namespace sa::lfo
 {
 namespace
 {
+    const std::vector<const char*> kFxNames    = { "Delay", "Filter", "Reverb", "Bitcrush", "Autopan", "Mod FX" };
+    const std::vector<const char*> kParamSlots = { "1", "2", "3", "4", "5", "6" };   // relabelled per target
     const std::vector<const char*> kShapeNames = { "Sine", "Tri", "Saw", "Ramp", "Sqr", "S&H", "Drift" };
     const std::vector<const char*> kSyncNames  = { "Free", "4bar", "2bar", "1bar", "1/2", "1/4", "1/8", "1/16" };
     const double kSyncBeats[] = { 0.0, 16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25 };   // cycle length in beats
@@ -20,52 +22,74 @@ namespace
     }
 }
 
-FxInfo withLfo (FxInfo info, std::vector<int> targets)
+const std::vector<TargetFx>& targets()
 {
-    std::vector<const char*> targetNames;
-    for (int t : targets) targetNames.push_back (info.params[(size_t) t].label);
-
-    info.lfoBase    = (int) info.params.size();
-    info.lfoTargets = std::move (targets);
-    // Order must match lfo::Param.
-    info.params.push_back ({ "lfoTarget", "LFO To",    0.0f, targetNames });
-    info.params.push_back ({ "lfoShape",  "LFO Shape", 0.0f, kShapeNames });
-    info.params.push_back ({ "lfoSync",   "LFO Sync",  0.0f, kSyncNames });
-    info.params.push_back ({ "lfoPolar",  "LFO Polar", 0.0f, kPolarityNames });
-    info.params.push_back ({ "lfoRate",   "LFO Rate",  0.45f });
-    info.params.push_back ({ "lfoDepth",  "LFO Depth", 0.0f });   // 0 = off
-    return info;
+    // Order must match kFxNames. Distortion, Compression, Limiter and Ducker are not offered.
+    static const std::vector<TargetFx> t = {
+        { FxType::Delay,    { 0, 1, 2, 3, 9, 4 } },   // Time, Feedbk, LP, HP, Send, Mix
+        { FxType::Filter,   { 0, 1, 2, 4 } },      // Cutoff, Reso, Env, Mix
+        { FxType::Reverb,   { 3, 2 } },            // Send, Mix
+        { FxType::Bitcrush, { 0, 1, 2 } },         // Bits, Rate, Mix
+        { FxType::Autopan,  { 0, 1, 2 } },         // Rate, Depth, Phase
+        { FxType::Mod,      { 0, 1, 2, 3, 6, 4 } },   // Rate, Depth, Time, Feedbk, Send, Mix
+    };
+    return t;
 }
 
-bool has (const FxInfo& info) { return info.lfoBase >= 0 && ! info.lfoTargets.empty(); }
-
-int targetParam (const FxInfo& info, const std::vector<float>& p)
+FxInfo info()
 {
-    if (! has (info) || val (p, info.lfoBase + pDepth, 0.0f) <= 0.0001f) return -1;
-    return info.lfoTargets[(size_t) seg (p, info.lfoBase + pTarget, (int) info.lfoTargets.size())];
+    // Default: a gentle one-bar sine on the Filter cutoff. The slot itself starts off.
+    return { "LFO", { { "fx",     "To",     1.0f, kFxNames },
+                      { "param",  "Param",  0.0f, kParamSlots },
+                      { "shape",  "Shape",  0.0f, kShapeNames },
+                      { "sync",   "Sync",   3.0f, kSyncNames },
+                      { "polar",  "Polar",  0.0f, kPolarityNames },
+                      { "rate",   "Rate",   0.45f },
+                      { "depth",  "Depth",  0.3f } }, true };
+}
+
+Target target (const std::vector<float>& p)
+{
+    const auto& t = targets();
+    const auto& fx = t[(size_t) seg (p, pFx, (int) t.size())];
+    return { fx.type, fx.params[(size_t) seg (p, pParam, (int) fx.params.size())] };
+}
+
+juce::String paramLabel (FxType type, int param)
+{
+    const auto& ps = fxInfo (type).params;
+    return juce::isPositiveAndBelow (param, (int) ps.size()) ? juce::String (ps[(size_t) param].label) : juce::String();
+}
+
+bool active (const FxSlot& s)
+{
+    return s.type == FxType::Lfo && s.on && val (s.params, pDepth, 0.0f) > 0.0001f;
 }
 
 double rateHz (float r) { return 0.05 * std::pow (400.0, (double) juce::jlimit (0.0f, 1.0f, r)); }
 
-static double cycleSecondsAt (const std::vector<float>& p, int base, double tempoBpm)
+double cycleSeconds (const std::vector<float>& p, double tempoBpm)
 {
-    const int s = seg (p, base + pSync, (int) kSyncNames.size());
-    if (s == 0) return 1.0 / rateHz (val (p, base + pRate, 0.45f));
+    const int s = seg (p, pSync, (int) kSyncNames.size());
+    if (s == 0) return 1.0 / rateHz (val (p, pRate, 0.45f));
     return kSyncBeats[s] * 60.0 / juce::jmax (1.0, tempoBpm);
 }
 
-double cycleSeconds (const std::vector<float>& lfoParams, double tempoBpm)
+juce::String rateText (const std::vector<float>& p, double tempoBpm)
 {
-    return cycleSecondsAt (lfoParams, 0, tempoBpm);
-}
-
-juce::String rateText (const FxInfo& info, const std::vector<float>& p, double tempoBpm)
-{
-    if (! has (info)) return {};
-    const int s = seg (p, info.lfoBase + pSync, (int) kSyncNames.size());
-    const double hz = 1.0 / cycleSecondsAt (p, info.lfoBase, tempoBpm);
+    const int s = seg (p, pSync, (int) kSyncNames.size());
+    const double hz = 1.0 / cycleSeconds (p, tempoBpm);
     const juce::String hzText = hz >= 10.0 ? juce::String (hz, 1) + " Hz" : juce::String (hz, 2) + " Hz";
     return s == 0 ? hzText : juce::String (kSyncNames[(size_t) s]) + "  " + hzText;
+}
+
+juce::String summary (const std::vector<float>& p)
+{
+    const auto t = target (p);
+    const int s = seg (p, pSync, (int) kSyncNames.size());
+    return ("-> " + juce::String (fxInfo (t.type).name) + " " + paramLabel (t.type, t.param) + " - "
+            + kShapeNames[(size_t) seg (p, pShape, (int) kShapeNames.size())] + " "
+            + (s == 0 ? juce::String (rateHz (val (p, pRate, 0.45f)), 2) + "hz" : juce::String (kSyncNames[(size_t) s]))).toLowerCase();
 }
 
 float preview (Shape s, double ph)
@@ -85,12 +109,10 @@ float preview (Shape s, double ph)
     return 0.0f;
 }
 
-void Block::prepare (const FxInfo& info, double sampleRate, double tempoBpm, int seed)
+void Block::prepare (double sampleRate, double tempoBpm)
 {
-    base = has (info) ? info.lfoBase : -1;
-    targets = info.lfoTargets;
     sr = sampleRate; tempo = tempoBpm; phase = 0.0;
-    rng.setSeed ((juce::int64) (0x5A17 + seed * 7919));
+    rng.setSeed ((juce::int64) 0x5A17);
     rndPrev = rng.nextFloat() * 2.0f - 1.0f;
     rndNext = rng.nextFloat() * 2.0f - 1.0f;
 }
@@ -102,29 +124,24 @@ float Block::shapeValue (Shape s)
     return preview (s, phase);
 }
 
-int Block::target (const std::vector<float>& ep) const
+float Block::offset (const std::vector<float>& p)
 {
-    return targets[(size_t) seg (ep, base + pTarget, (int) targets.size())];
-}
-
-float Block::offset (const std::vector<float>& ep)
-{
-    if (base < 0 || base + kNumParams > (int) ep.size()) return 0.0f;
-    const float depth = juce::jlimit (0.0f, 1.0f, ep[(size_t) (base + pDepth)]);
+    if ((int) p.size() < kNumParams) return 0.0f;
+    const float depth = juce::jlimit (0.0f, 1.0f, p[(size_t) pDepth]);
     if (depth <= 0.0001f) return 0.0f;
-    const auto shape = (Shape) seg (ep, base + pShape, (int) kShapeNames.size());
-    const auto pol   = (Polarity) seg (ep, base + pPolarity, (int) kPolarityNames.size());
+    const auto shape = (Shape) seg (p, pShape, (int) kShapeNames.size());
+    const auto pol   = (Polarity) seg (p, pPolarity, (int) kPolarityNames.size());
     float v = shapeValue (shape);                              // -1..1
     if (pol == Polarity::Up)   v = 0.5f * (v + 1.0f);          //  0..1
     if (pol == Polarity::Down) v = -0.5f * (v + 1.0f);         // -1..0
     return depth * v;
 }
 
-void Block::advance (const std::vector<float>& ep, int numSamples)
+void Block::advance (const std::vector<float>& p, int numSamples)
 {
-    if (base < 0 || base + kNumParams > (int) ep.size()) return;
+    if ((int) p.size() < kNumParams) return;
     // Advances even at depth 0, so turning the depth up mid-render joins a running LFO.
-    phase += (double) numSamples / (cycleSecondsAt (ep, base, tempo) * sr);
+    phase += (double) numSamples / (cycleSeconds (p, tempo) * sr);
     while (phase >= 1.0)
     {
         phase -= 1.0;
@@ -133,29 +150,14 @@ void Block::advance (const std::vector<float>& ep, int numSamples)
     }
 }
 
-void Block::apply (std::vector<float>& ep, int numSamples)
+float offsetAt (const std::vector<float>& p, double sampleRate, double tempoBpm, int samplePos)
 {
-    if (base < 0 || base + kNumParams > (int) ep.size()) return;
-    const float off = offset (ep);
-    if (off != 0.0f)
-    {
-        const int t = target (ep);
-        if (juce::isPositiveAndBelow (t, base)) ep[(size_t) t] += off;
-    }
-    advance (ep, numSamples);
-}
-
-float offsetAt (const FxInfo& info, const std::vector<float>& params, double sampleRate,
-                double tempoBpm, int seed, int samplePos, int* targetOut)
-{
-    if (targetOut != nullptr) *targetOut = -1;
-    if (! has (info) || (int) params.size() < info.lfoBase + kNumParams) return 0.0f;
+    if ((int) p.size() < kNumParams) return 0.0f;
     Block b;
-    b.prepare (info, sampleRate, tempoBpm, seed);
+    b.prepare (sampleRate, tempoBpm);
     constexpr int kRenderBlock = 64;                           // FxRack::process block size
     for (int start = 0; start + kRenderBlock <= samplePos; start += kRenderBlock)
-        b.advance (params, kRenderBlock);
-    if (targetOut != nullptr) *targetOut = b.target (params);
-    return b.offset (params);
+        b.advance (p, kRenderBlock);
+    return b.offset (p);
 }
 }

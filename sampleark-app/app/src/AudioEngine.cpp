@@ -1,5 +1,6 @@
 #include "AudioEngine.h"
 #include "FxLfo.h"
+#include "FxThrows.h"
 
 namespace
 {
@@ -445,7 +446,13 @@ bool AudioEngine::isSlotModulated (int slot) const
         if (t.on && t.kind == TransTarget::EffectParam && t.slot == slot)
             return true;
     const auto& s = fxRack.slots()[(size_t) juce::jlimit (0, kNumSlots - 1, slot)];
-    return s.on && lfo::targetParam (fxInfo (s.type), s.params) >= 0;
+    if (! s.on) return false;
+    for (const auto& l : fxRack.slots())                      // the LFO layer / Throws pointing at this effect
+    {
+        if (lfo::active (l) && lfo::target (l.params).type == s.type) return true;
+        if (l.type == FxType::Throws && l.on && throws::targetType (l.params) == s.type) return true;
+    }
+    return false;
 }
 
 // How far modulation pushes a Delay's Time away from its knob at the playhead — the same sum the
@@ -489,8 +496,25 @@ float AudioEngine::liveLfoOffset (int slot, int& target) const
     slot = juce::jlimit (0, kNumSlots - 1, slot);
     const auto& s = fxRack.slots()[(size_t) slot];
     if (! isPlaying() || fileSampleRate <= 0.0 || ! s.on) return 0.0f;
-    const int pos = (int) (transport.getCurrentPosition() * fileSampleRate);   // same clock as liveParams
-    return lfo::offsetAt (fxInfo (s.type), s.params, fileSampleRate, tempoBpm, slot, pos, &target);
+    for (const auto& l : fxRack.slots())                      // the LFO layer, if it targets this effect
+    {
+        if (! lfo::active (l)) continue;
+        const auto t = lfo::target (l.params);
+        if (t.type != s.type) continue;
+        target = t.param;
+        const int pos = (int) (transport.getCurrentPosition() * fileSampleRate);   // same clock as liveParams
+        return lfo::offsetAt (l.params, fileSampleRate, tempoBpm, pos);
+    }
+    return 0.0f;
+}
+
+int AudioEngine::liveThrowStep() const
+{
+    if (! isPlaying() || fileSampleRate <= 0.0) return -1;
+    for (const auto& s : fxRack.slots())
+        if (s.type == FxType::Throws && s.on)
+            return throws::stepAt ((long long) (transport.getCurrentPosition() * fileSampleRate), fileSampleRate, tempoBpm);
+    return -1;
 }
 
 std::vector<float> AudioEngine::liveParams (int slot, bool withLfo) const
@@ -516,8 +540,16 @@ std::vector<float> AudioEngine::liveParams (int slot, bool withLfo) const
                 add += t.depth * (shapeEval (t, transPhase (t, pos, outLen, fileSampleRate, tempoBpm)) * 2.0f - 1.0f);
         out[(size_t) pi] = juce::jlimit (0.0f, 1.0f, out[(size_t) pi] + add);
     }
+    // Throws: the target's Send knob shows the send at this step.
+    for (const auto& l : fxRack.slots())
+        if (l.type == FxType::Throws && l.on && throws::targetType (l.params) == fxRack.slots()[(size_t) slot].type)
+        {
+            const int mp = throws::sendParam (fxRack.slots()[(size_t) slot].type);
+            if (juce::isPositiveAndBelow (mp, (int) out.size()))
+                out[(size_t) mp] = throws::sendFor (l.params, throws::stepAt (pos, fileSampleRate, tempoBpm));
+        }
     if (! withLfo) return out;
-    int lfoTarget = -1;                                  // and the slot's own LFO, as the render adds it
+    int lfoTarget = -1;                                  // and the LFO layer, as the render adds it
     const float lfoOff = liveLfoOffset (slot, lfoTarget);
     if (juce::isPositiveAndBelow (lfoTarget, (int) out.size()))
         out[(size_t) lfoTarget] = juce::jlimit (0.0f, 1.0f, out[(size_t) lfoTarget] + lfoOff);

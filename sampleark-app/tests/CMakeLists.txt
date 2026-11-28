@@ -12,6 +12,7 @@ set(SA_ENGINE_SOURCES
     ${CMAKE_SOURCE_DIR}/app/src/AudioEngine.cpp
     ${CMAKE_SOURCE_DIR}/app/src/FxRack.cpp
     ${CMAKE_SOURCE_DIR}/app/src/FxLfo.cpp
+    ${CMAKE_SOURCE_DIR}/app/src/FxThrows.cpp
     ${CMAKE_SOURCE_DIR}/app/src/Transformer.cpp
     ${CMAKE_SOURCE_DIR}/app/src/Variations.cpp
 )

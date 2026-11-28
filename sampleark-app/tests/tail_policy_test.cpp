@@ -56,7 +56,9 @@ int main()
 
     auto run = [&] (const char* label, TailMode rvbMode, float rvbAmt, TailMode dlyMode, float dlyAmt)
     {
-        FxRack rack;                                   // defaults: delay + reverb both active
+        FxRack rack;                                   // a fresh rack starts all off: switch on delay + reverb
+        rack.slots()[kSlotDelay].on = true;
+        rack.slots()[kSlotReverb].on = true;
         rack.setParam (kSlotDelay, 0, 0.0536f);        // ~54 ms free time -> ~0.30 s ring-out
         rack.setParam (kSlotDelay, 1, 0.30f);          // feedback
         rack.setParam (kSlotReverb, 0, 0.0f);          // size 0 + decay 0 -> 0.60 s ring-out
@@ -98,6 +100,8 @@ int main()
     ok &= check ("TIME 2 s padded exact",      longTime, 3.00, 0.0015);
 
     // Live path: the worker render + the retained-tail capture behind the cut.
+    if (! eng.rack().slots()[kSlotDelay].on)  eng.rackToggleBypass (kSlotDelay);
+    if (! eng.rack().slots()[kSlotReverb].on) eng.rackToggleBypass (kSlotReverb);
     eng.rackSetParam (kSlotDelay, 0, 0.0536f); eng.rackSetParam (kSlotDelay, 1, 0.30f);
     eng.rackSetParam (kSlotReverb, 0, 0.0f);   eng.rackSetParam (kSlotReverb, 1, 0.0f);
     auto settle = [&] { for (int i = 0; i < 400 && eng.isRenderBusy(); ++i) juce::Thread::sleep (10); juce::Thread::sleep (60); };

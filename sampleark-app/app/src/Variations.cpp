@@ -1,5 +1,6 @@
 #include "Variations.h"
 #include "FxLfo.h"
+#include "FxThrows.h"
 #include <cmath>
 
 namespace sa
@@ -35,8 +36,8 @@ bool on (const ScopeMask& m, Scope s) { return m[(size_t) s]; }
 // than per-effect: e.g. a distortion's tone is Filter, its mix is Plug-ins.
 Scope categoryScope (FxType type, int pi)
 {
-    if (const auto& inf = fxInfo (type); inf.lfoBase >= 0 && pi >= inf.lfoBase)
-        return Scope::Plugins;                                       // any effect's assignable LFO
+    if (type == FxType::Lfo)
+        return pi == lfo::pSync || pi == lfo::pRate ? Scope::Timing : Scope::Plugins;   // the LFO layer
     switch (type)
     {
         case FxType::Distortion:  return pi == 0 ? Scope::Mangle : pi == 1 ? Scope::Filter : Scope::Plugins;
@@ -51,6 +52,9 @@ Scope categoryScope (FxType type, int pi)
         case FxType::Reverb:      return Scope::Tail;
         case FxType::Limiter:     return pi == 1 ? Scope::Envelopes : Scope::Dynamics;   // release = envelope
         case FxType::Autopan:     return pi == 0 ? Scope::Timing : Scope::Plugins;
+        case FxType::Throws:      return pi >= throws::pStep0 ? Scope::Timing : Scope::Tail;   // steps / send levels
+        case FxType::Mod:         return pi == 2 ? Scope::Timing : pi == 3 ? Scope::Tail : Scope::Plugins;
+        case FxType::Ducker:      return pi == 0 ? Scope::Dynamics : pi <= 2 ? Scope::Envelopes : Scope::Timing;   // depth / hold+release / every
         default:                  return Scope::Plugins;
     }
 }
@@ -69,17 +73,22 @@ struct Range { float lo, hi; };
 // parameters with a genuine danger zone are narrowed (Arch05 metadata, normalised units).
 Range musicalRange (FxType type, int pi)
 {
-    if (const auto& inf = fxInfo (type); inf.lfoBase >= 0 && pi == inf.lfoBase + lfo::pDepth)
-        return { 0.0f, 0.25f };                                      // LFO depth: a wobble, not a warble
+    if (type == FxType::Lfo && pi == lfo::pDepth)
+        return { 0.0f, 0.35f };                                      // LFO depth: a wobble, not a warble
 
     switch (type)
     {
         case FxType::Filter:      if (pi == 1) return { 0.0f, 0.6f };  break;   // reso > 0.6 self-oscillates
         case FxType::Distortion:  if (pi == 0) return { 0.0f, 0.7f };  break;   // drive past 0.7 = full destroy
         case FxType::Bitcrush:    if (pi <= 1) return { 0.25f, 1.0f }; break;   // very low bits/rate = gated noise
-        case FxType::Delay:       if (pi == 1) return { 0.0f, 0.6f };  break;   // feedback past 0.6 = runaway
-        case FxType::Reverb:      if (pi == 1) return { 0.0f, 0.75f }; break;   // decay past 0.75 = endless wash
+        case FxType::Delay:       if (pi == 1) return { 0.0f, 0.6f };           // feedback past 0.6 = runaway
+                                  if (pi == 9) return { 0.6f, 1.0f };  break;   // send
+        case FxType::Mod:         if (pi == 3) return { 0.0f, 0.7f };           // flange feedback near max = ringing
+                                  if (pi == 6) return { 0.6f, 1.0f };  break;   // send: never mutated to nothing
+        case FxType::Reverb:      if (pi == 1) return { 0.0f, 0.75f };          // decay past 0.75 = endless wash
+                                  if (pi == 3) return { 0.6f, 1.0f };  break;   // send
         case FxType::Compression: if (pi == 0) return { 0.2f, 1.0f };           // very low thresh = over-compress
+                                  if (pi == 5) return { 0.35f, 0.65f };         // input: +/-3 dB nudges
                                   if (pi == 1) return { 0.0f, 0.8f };  break;   // ratio
         case FxType::Limiter:     if (pi == 0) return { 0.4f, 1.0f };  break;   // very low ceiling = brick-wall
         default: break;
@@ -126,6 +135,9 @@ void mutate (Variation& v, const Variation& base, juce::uint32 seed, float level
         for (int pi = 0; pi < (int) slot.params.size(); ++pi)
         {
             if (! paramInScope (slot.type, pi, scope)) continue;
+            if (slot.type == FxType::Distortion && pi == 3) continue;   // LEVEL Match is the user's call
+            if (slot.type == FxType::Lfo && (pi == lfo::pFx || pi == lfo::pParam)) continue;   // where it points is the user's call
+            if (slot.type == FxType::Throws && pi == throws::pTo) continue;
             const bool seg = pi < (int) info.params.size() && info.params[pi].isSeg();
             if (seg)
             {

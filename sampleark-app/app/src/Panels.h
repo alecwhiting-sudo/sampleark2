@@ -4,6 +4,7 @@
 #include "FlatButton.h"
 #include "Knob.h"
 #include "LfoEditor.h"
+#include "ThrowsEditor.h"
 
 // Main-screen zones. Toolbar + SAMPLE + PREP are live (M1/M2); rack (M3) and
 // mutate/variations (M4) remain painted placeholders until their milestone.
@@ -220,6 +221,9 @@ class DetailPanel : public juce::Component
 public:
     void setEngine (AudioEngine* e) { engine = e; buildEditor(); }
     void refresh();                 // rebuild on selection change, else sync values
+    // While playing, move each modulated knob to where the LFO / transformers have it now
+    // (cleared when stopped). Returns true if any knob is showing a live value.
+    bool updateLive();
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -257,6 +261,8 @@ private:
 
     // Assignable LFO section, for effects whose FxInfo has one (FxLfo.h).
     std::unique_ptr<LfoEditor> lfoEditor;
+    std::unique_ptr<ThrowsEditor> throwsEditor;
+    int knobRowH() const;
     int extraControlsH() const;                // seg rows + TAIL row + LFO section
 
     // Dynamics meter ballistics (peak-hold + decay) for the displayed comp/limiter slot.

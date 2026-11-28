@@ -1,5 +1,6 @@
 #include "FxRack.h"
 #include "FxLfo.h"
+#include "FxThrows.h"
 #include <cmath>
 #include <memory>
 
@@ -8,20 +9,73 @@ namespace sa
 const FxInfo& fxInfo (FxType t)
 {
     static const FxInfo infos[] = {
-        { "Distortion",  {{"drive","Drive",0.55f},{"tone","Tone",0.5f},{"mix","Mix",0.7f}}, true },
-        { "Bitcrush",    {{"bits","Bits",0.45f},{"rate","Rate",0.5f},{"mix","Mix",0.6f}}, true },
-        { "Compression", {{"thr","Thresh",0.45f},{"ratio","Ratio",0.5f},{"atk","Attack",0.3f},{"rel","Release",0.5f},{"makeup","Makeup",0.25f}}, true },
-        lfo::withLfo ({ "Delay", {{"time","Time",0.4f},{"fb","Feedbk",0.45f},{"lp","LP",0.7f},{"hp","HP",0.15f},{"mix","Mix",0.3f},{"sync","Sync",0.0f,{"Free","1/4","1/8","1/8.","1/16"}},{"mode","Mode",0.0f,{"Mono","Ping","Mid"}},
-                                  {"change","Change",0.0f,{"Auto","Cut","Tape","Pitch","Spill"}},{"slew","Slew",0.05f}}, true },
-                      { 0, 1, 2, 3, 4 }),   // LFO -> Time / Feedbk / LP / HP / Mix (Slew only acts
-                                             // while Time moves, so it isn't an LFO target)
-        { "Reverb",      {{"size","Size",0.6f},{"decay","Decay",0.5f},{"mix","Mix",0.28f}}, true },
+        { "Distortion",  {{"drive","Drive",0.15f},{"tone","Tone",0.6f},{"mix","Mix",0.3f},{"level","Level",0.0f,{"Off","Match"}}}, true },
+        { "Bitcrush",    {{"bits","Bits",0.6f},{"rate","Rate",0.97f},{"mix","Mix",0.3f}}, true },   // mild: 10-bit, rate / 2, 30%
+        { "Compression", {{"thr","Thresh",0.45f},{"ratio","Ratio",0.5f},{"atk","Attack",0.3f},{"rel","Release",0.5f},{"makeup","Makeup",0.25f},{"in","Input",0.5f}}, true },
+        { "Delay", {{"time","Time",0.4f},{"fb","Feedbk",0.45f},{"lp","LP",0.7f},{"hp","HP",0.15f},{"mix","Mix",0.3f},{"sync","Sync",0.0f,{"Free","1/4","1/8","1/8.","1/16"}},{"mode","Mode",0.0f,{"Mono","Ping","Mid"}},
+                   {"change","Change",0.0f,{"Auto","Cut","Tape","Pitch","Spill"}},{"slew","Slew",0.05f},{"send","Send",1.0f}}, true },
+        { "Reverb",      {{"size","Size",0.6f},{"decay","Decay",0.5f},{"mix","Mix",0.28f},{"send","Send",1.0f}}, true },
         { "Filter",      {{"cut","Cutoff",0.66f},{"res","Reso",0.42f},{"env","Env",0.0f},{"type","Type",0.0f,{"LP","BP","HP"}},{"mix","Mix",1.0f}}, true },
         { "Limiter",     {{"ceil","Ceiling",0.85f},{"rel","Release",0.4f},{"makeup","Makeup",0.0f}}, true },
         { "Autopan",     {{"rate","Rate",0.5f},{"depth","Depth",0.45f},{"phase","Phase",0.0f}}, true },
+        { "Ducker",      {{"depth","Depth",0.7f},{"hold","Hold",0.3f},{"rel","Release",0.45f},{"every","Every",0.0f,{"Beat","2 beats","Bar","2 bars"}}}, true },
+        lfo::info(),      // LFO layer: moves a param of another effect (FxLfo.h)
+        throws::info(),   // step-sequenced send into Delay / Reverb / Mod FX (FxThrows.h)
+        { "Mod FX",      {{"rate","Rate",0.4f},{"depth","Depth",0.5f},{"time","Time",0.4f},{"fb","Feedbk",0.25f},{"mix","Mix",0.5f},
+                          {"mode","Mode",0.0f,{"Chorus","Flange","Delay"}},{"send","Send",1.0f}}, true },
     };
     return infos[(int) t];
 }
+
+double duckerFloorGain (float depth)   { return juce::Decibels::decibelsToGain (duckerDepthDb (depth)); }
+double duckerDepthDb (float depth)     { const float d = juce::jlimit (0.0f, 1.0f, depth); return d >= 0.999f ? -100.0 : -36.0 * d; }
+double duckerReleaseSeconds (float v)  { return 0.02 * std::pow (100.0, (double) juce::jlimit (0.0f, 1.0f, v)); }   // 20 ms .. 2 s
+double duckerEveryBeats (float seg)    { static const double b[] = { 1.0, 2.0, 4.0, 8.0 }; return b[juce::jlimit (0, 3, (int) std::round (seg))]; }
+double duckerHoldSeconds (float v)     { const double c = juce::jlimit (0.0f, 1.0f, v); return c * c; }   // 0 .. 1 s
+// Recovery after a hit, in dB from the floor back to 0. One smooth curve over hold + release:
+// during Hold it eases off the floor (x^4, so it mostly stays down but the bottom is rounded,
+// not square), then Release eases out to 0 dB, with the two joined at matching slope.
+double duckerGain (double t, float depth, double hold, double rel)
+{
+    const double floorDb = juce::jmax (-60.0, duckerDepthDb (depth));   // a full mute curves up from -60
+    const double T = hold + rel;
+    double r = 1.0;
+    if (t <= 0.0) r = 0.0;
+    else if (t < T)
+    {
+        const double u = t / T, h = hold / T;
+        const double a = h / (2.0 - h);                                 // recovered by the end of Hold
+        if (u < h) { const double w = u / h; r = a * w * w * w * w; }
+        else       { const double v = (u - h) / (1.0 - h); r = 1.0 - (1.0 - a) * (1.0 - v) * (1.0 - v); }
+    }
+    if (r <= 0.0 && duckerDepthDb (depth) < -99.0) return 0.0;         // full depth: silent at the hit
+    return juce::Decibels::decibelsToGain (floorDb * (1.0 - r), -200.0);
+}
+
+static double logRange (double lo, double hi, float v) { return lo * std::pow (hi / lo, (double) juce::jlimit (0.0f, 1.0f, v)); }
+static int    modMode  (int m) { return juce::jlimit (0, 2, m); }
+double modRateHz (int m, float v)
+{
+    static const double lo[] = { 0.1, 0.03, 0.1 }, hi[] = { 3.0, 2.0, 6.0 };
+    return logRange (lo[modMode (m)], hi[modMode (m)], v);
+}
+double modTimeMs (int m, float v)
+{
+    static const double lo[] = { 7.0, 0.3, 40.0 }, hi[] = { 30.0, 6.0, 300.0 };
+    return logRange (lo[modMode (m)], hi[modMode (m)], v);
+}
+double modDepthMs (int m, float v)
+{
+    static const double hi[] = { 6.0, 4.0, 3.0 };
+    return hi[modMode (m)] * juce::jlimit (0.0f, 1.0f, v);
+}
+double modFeedback (int m, float v)
+{
+    static const double hi[] = { 0.5, 0.95, 0.75 };
+    return hi[modMode (m)] * juce::jlimit (0.0f, 1.0f, v);
+}
+
+double compInputDb (float norm) { return -10.0 + 20.0 * (double) juce::jlimit (0.0f, 1.0f, norm); }   // -10 .. +10 dB
 
 double compRatio (float norm)
 {
@@ -46,14 +100,20 @@ FxSlot::FxSlot (FxType t, bool isOn) : type (t), on (isOn)
 
 FxRack::FxRack()
 {
-    slotArray[0] = FxSlot (FxType::Distortion,  true);
-    slotArray[1] = FxSlot (FxType::Bitcrush,    true);
-    slotArray[2] = FxSlot (FxType::Compression, false);
-    slotArray[3] = FxSlot (FxType::Delay,       true);
-    slotArray[4] = FxSlot (FxType::Reverb,      true);
-    slotArray[5] = FxSlot (FxType::Filter,      true);
-    slotArray[6] = FxSlot (FxType::Limiter,     true);
-    slotArray[7] = FxSlot (FxType::Autopan,     false);
+    // A fresh start: every effect off (switch on what you want), Distortion and Bitcrush on mild
+    // settings, and the two that make no sound - LFO and Throws - last in the chain.
+    slotArray[0]  = FxSlot (FxType::Distortion,  false);
+    slotArray[1]  = FxSlot (FxType::Bitcrush,    false);
+    slotArray[2]  = FxSlot (FxType::Compression, false);
+    slotArray[3]  = FxSlot (FxType::Delay,       false);
+    slotArray[4]  = FxSlot (FxType::Reverb,      false);
+    slotArray[5]  = FxSlot (FxType::Filter,      false);
+    slotArray[6]  = FxSlot (FxType::Ducker,      false);
+    slotArray[7]  = FxSlot (FxType::Limiter,     false);
+    slotArray[8]  = FxSlot (FxType::Autopan,     false);
+    slotArray[9]  = FxSlot (FxType::Mod,         false);
+    slotArray[10] = FxSlot (FxType::Lfo,         false);
+    slotArray[11] = FxSlot (FxType::Throws,      false);
 }
 
 const char* tailModeName (TailMode m)
@@ -225,6 +285,24 @@ struct Proc
     virtual float lastGrDb() const { return 0.0f; }
 };
 
+// Send: how much of the input goes INTO an effect (Delay / Reverb / Mod FX), separate from its
+// dry/wet Mix. Read from the effect's Send param every block (knob, LFO, transformers, Throws),
+// ramped over 3 ms; what is already inside keeps ringing when it drops. At 100% (the default)
+// it is exactly 1, so the effect sounds as it did before Send existed.
+struct SendGain
+{
+    float g = 1.0f, target = 1.0f, a = 1.0f;
+    bool first = true;
+    void prepare (double sr) { a = (float) (1.0 - std::exp (-1.0 / (0.003 * sr))); g = target = 1.0f; first = true; }
+    void set (const std::vector<float>& p, int idx)
+    {
+        target = juce::jlimit (0.0f, 1.0f, idx < (int) p.size() ? p[(size_t) idx] : 1.0f);
+        if (first) { g = target; first = false; }      // a render starts at its first value
+    }
+    float next() { g += a * (target - g); return g; }
+    bool unity() const { return g == 1.0f && target == 1.0f; }
+};
+
 struct FilterProc : Proc
 {
     double sr = 44100.0, aAtk = 0.0, aRel = 0.0, ic1[2] = {0,0}, ic2[2] = {0,0};
@@ -269,26 +347,42 @@ struct FilterProc : Proc
 struct DistortionProc : Proc
 {
     float y[2] = {0,0};
-    void prepare (double, double, const std::vector<float>&) override { y[0]=y[1]=0.0f; }
+    // LEVEL Match: follow input and output loudness (~300 ms RMS, channels linked) and scale the
+    // output so it sits at the input's level - drive changes the colour, not the volume.
+    double envIn = 0.0, envOut = 0.0, envA = 0.0, g = 1.0;
+    void prepare (double s, double, const std::vector<float>&) override
+    {
+        y[0]=y[1]=0.0f; envIn = envOut = 0.0; g = 1.0;
+        envA = 1.0 - std::exp (-1.0 / (0.3 * s));
+    }
     void process (juce::AudioBuffer<float>& buf, int start, int num, const std::vector<float>& p) override
     {
         const float drive = juce::jlimit (0.0f, 1.0f, p[0]);
         const float tone  = juce::jlimit (0.0f, 1.0f, p[1]);
         const float mix   = juce::jlimit (0.0f, 1.0f, p[2]);
+        const bool match  = p.size() > 3 && std::round (p[3]) >= 1.0f;
         const double k = 1.0 + drive * 24.0, nk = std::tanh (k);
         const float a = 0.05f + tone * 0.95f;
-        for (int ch = 0; ch < buf.getNumChannels() && ch < 2; ++ch)
+        const int nch = juce::jmin (2, buf.getNumChannels());
+        float* d[2] = { buf.getWritePointer (0), nch > 1 ? buf.getWritePointer (1) : nullptr };
+        for (int n = start; n < start + num; ++n)
         {
-            auto* d = buf.getWritePointer (ch);
-            float Y = y[ch];
-            for (int n = start; n < start + num; ++n)
+            double eIn = 0.0, eOut = 0.0;
+            for (int ch = 0; ch < nch; ++ch)
             {
-                const float x = d[n];
+                const float x = d[ch][n];
                 const float wet = (float) (std::tanh (x * k) / nk);
-                Y += a * (wet - Y);
-                d[n] = x * (1.0f - mix) + Y * mix;
+                y[ch] += a * (wet - y[ch]);
+                const float o = x * (1.0f - mix) + y[ch] * mix;
+                eIn += (double) x * x; eOut += (double) o * o;
+                d[ch][n] = o;
             }
-            y[ch] = Y;
+            if (! match) continue;
+            envIn  += envA * (eIn  - envIn);
+            envOut += envA * (eOut - envOut);
+            if (envIn > 1.0e-10 && envOut > 1.0e-12)                   // hold the gain through silence
+                g = juce::jlimit (0.05, 4.0, std::sqrt (envIn / envOut));
+            for (int ch = 0; ch < nch; ++ch) d[ch][n] = (float) (d[ch][n] * g);
         }
     }
 };
@@ -367,6 +461,8 @@ struct DelayProc : Proc
     double kQ = 1.0 / 1.3, a1L=0,a2L=0,a3L=0, a1H=0,a2H=0,a3H=0;
     bool lpA = false, hpA = false;
 
+    SendGain send;                                // what is written INTO the delay (dry untouched)
+
     void prepare (double s, double tempo, const std::vector<float>& base) override
     {
         sr = s;
@@ -378,6 +474,7 @@ struct DelayProc : Proc
         ds  = juce::jmax (1, (int) (sa::delayTimeSeconds (base, tempo) * sr));
         autoXf = juce::jmax (1, (int) (0.010 * sr));                     // Auto/synced: 10 ms crossfade
         autoA  = 1.0 - std::exp (-1.0 / (0.005 * sr));                   // Auto/free: ~5 ms glide
+        send.prepare (sr);
         setSlew (slewMs);
         cap = (int) std::ceil (ds * std::pow (2.0, kMaxOctaves)) + 4;   // free x4 / synced 1/16 -> 1/4
         const int voices = (change == chSpill) ? kVoices : 1;
@@ -490,6 +587,7 @@ struct DelayProc : Proc
         { const double g = std::tan (pi * hpFc / sr); a1H = 1.0/(1.0+g*(g+kQ)); a2H = g*a1H; a3H = g*a2H; }
         lpA = (lp < 0.999f); hpA = (hp > 0.001f);
         setSlew (sa::delaySlewMs (p.size() > 8 ? p[8] : 0.05f));      // transformers may move it
+        send.set (p, 9);
 
         // ---- how this block's target time is reached
         const double target = targetDelay (p);
@@ -524,8 +622,10 @@ struct DelayProc : Proc
         for (int n = start; n < start + num; ++n)
         {
             const float x0 = d0[n], x1 = stereo ? d1[n] : 0.0f;
-            const float monoIn = (x0 + x1) * 0.5f;
             float wet0 = 0.0f, wet1 = 0.0f;
+            const float sg = send.next();
+            const float s0 = x0 * sg, s1 = x1 * sg;                       // what goes into the line
+            const float monoIn = (s0 + s1) * 0.5f;
 
             if (eff == chPitch)
             {
@@ -539,10 +639,10 @@ struct DelayProc : Proc
                 if (! ping)
                 {
                     const float fL = (float) svf (rL, vo.l1L, vo.l2L, vo.h1L, vo.h2L);
-                    wet0 = fL; wL = std::tanh (x0 + fL * fb);
+                    wet0 = fL; wL = std::tanh (s0 + fL * fb);
                     float fR = 0.0f;
                     if (stereo) { fR = (float) svf (rR, vo.l1R, vo.l2R, vo.h1R, vo.h2R); wet1 = fR; }
-                    wR = std::tanh (x1 + fR * fb);
+                    wR = std::tanh (s1 + fR * fb);
                 }
                 else
                 {
@@ -579,12 +679,12 @@ struct DelayProc : Proc
                     {
                         const float fL = (float) svf (readVoice (vo, vo.L), vo.l1L, vo.l2L, vo.h1L, vo.h2L);
                         wet0 += fL;
-                        vo.L[(size_t) wp] = std::tanh (x0 * in + fL * fb);
+                        vo.L[(size_t) wp] = std::tanh (s0 * in + fL * fb);
                         if (stereo)
                         {
                             const float fR = (float) svf (readVoice (vo, vo.R), vo.l1R, vo.l2R, vo.h1R, vo.h2R);
                             wet1 += fR;
-                            vo.R[(size_t) wp] = std::tanh (x1 * in + fR * fb);
+                            vo.R[(size_t) wp] = std::tanh (s1 * in + fR * fb);
                         }
                     }
                     else
@@ -637,6 +737,7 @@ struct CompressionProc : Proc
         const double aA = 1.0 - std::exp (-1.0 / (atkSec * sr));
         const double aR = 1.0 - std::exp (-1.0 / (relSec * sr));
         const float  makeup = (float) std::pow (10.0, (mk * 24.0) / 20.0);   // user makeup: 0 .. +24 dB
+        const float  inGain = (float) juce::Decibels::decibelsToGain (compInputDb (p.size() > 5 ? p[5] : 0.5f));   // before detection
         float grPeak = 0.0f;
         for (int ch = 0; ch < buf.getNumChannels() && ch < 2; ++ch)
         {
@@ -644,7 +745,7 @@ struct CompressionProc : Proc
             double E = envDb[ch];
             for (int n = start; n < start + num; ++n)
             {
-                const float x = d[n];
+                const float x = d[n] * inGain;
                 const double lvlDb = 20.0 * std::log10 (juce::jmax (1.0e-6f, std::abs (x)));
                 const double grTarget = (lvlDb > thrDb) ? (lvlDb - thrDb) * (1.0 - 1.0 / ratio) : 0.0;
                 E += ((grTarget > E) ? aA : aR) * (grTarget - E);
@@ -661,24 +762,56 @@ struct CompressionProc : Proc
 struct ReverbProc : Proc
 {
     juce::Reverb rev;
-    void prepare (double s, double, const std::vector<float>&) override { rev.setSampleRate (s); rev.reset(); }
+    // Send below 100%: the input is copied, the copy scaled by the (smoothed) send and reverberated
+    // wet-only, then mixed with the dry at Mix - so the tail already in the reverb rings on when
+    // the send drops. At 100% it runs in place exactly as it always has.
+    SendGain send;
+    bool viaSend = false;
+    std::vector<float> tL, tR;
+    void prepare (double s, double, const std::vector<float>&) override
+    {
+        rev.setSampleRate (s); rev.reset();
+        send.prepare (s); viaSend = false;
+        tL.assign (256, 0.0f); tR.assign (256, 0.0f);
+    }
     void process (juce::AudioBuffer<float>& buf, int start, int num, const std::vector<float>& p) override
     {
         const float size  = juce::jlimit (0.0f, 1.0f, p[0]);
         const float decay = juce::jlimit (0.0f, 1.0f, p.size() > 1 ? p[1] : 0.5f);
         const float mix   = juce::jlimit (0.0f, 1.0f, p.size() > 2 ? p[2] : 0.28f);
+        send.set (p, 3);
+        if (! send.unity()) viaSend = true;            // once moved, stay on the send path (no switch clicks)
         juce::Reverb::Parameters rp;
         rp.roomSize   = 0.3f + size * 0.7f;
         rp.damping    = juce::jlimit (0.0f, 1.0f, 1.0f - decay * 0.9f);
         rp.wetLevel   = mix;
-        rp.dryLevel   = 1.0f - mix;
+        rp.dryLevel   = viaSend ? 0.0f : 1.0f - mix;
         rp.width      = 1.0f;
         rp.freezeMode = 0.0f;
         rev.setParameters (rp);
-        if (buf.getNumChannels() >= 2)
-            rev.processStereo (buf.getWritePointer (0) + start, buf.getWritePointer (1) + start, num);
-        else
-            rev.processMono (buf.getWritePointer (0) + start, num);
+        const bool stereo = buf.getNumChannels() >= 2;
+        if (! viaSend)
+        {
+            if (stereo) rev.processStereo (buf.getWritePointer (0) + start, buf.getWritePointer (1) + start, num);
+            else        rev.processMono (buf.getWritePointer (0) + start, num);
+            return;
+        }
+        if ((int) tL.size() < num) { tL.resize ((size_t) num); tR.resize ((size_t) num); }
+        auto* d0 = buf.getWritePointer (0) + start;
+        auto* d1 = stereo ? buf.getWritePointer (1) + start : nullptr;
+        for (int n = 0; n < num; ++n)
+        {
+            const float sg = send.next();
+            tL[(size_t) n] = d0[n] * sg;
+            tR[(size_t) n] = stereo ? d1[n] * sg : 0.0f;
+        }
+        if (stereo) rev.processStereo (tL.data(), tR.data(), num);
+        else        rev.processMono (tL.data(), num);
+        for (int n = 0; n < num; ++n)
+        {
+            d0[n] = d0[n] * (1.0f - mix) + tL[(size_t) n];
+            if (stereo) d1[n] = d1[n] * (1.0f - mix) + tR[(size_t) n];
+        }
     }
 };
 
@@ -744,6 +877,107 @@ struct AutopanProc : Proc
     }
 };
 
+// Tempo ducker: a "sidechain" dip on every beat / 2 beats / bar / 2 bars from the start of the
+// sample, held down for Hold, then a slew back up over Release. The dip is ramped in over 6 ms *before* each hit
+// (the grid is known, so this is free lookahead) so the hit lands fully ducked and never clicks.
+struct DuckerProc : Proc
+{
+    double sr = 44100.0, beatSec = 0.5;
+    long long clock = 0;
+    void prepare (double s, double tempo, const std::vector<float>&) override
+    {
+        sr = s; beatSec = 60.0 / juce::jmax (1.0, tempo); clock = 0;
+    }
+    void process (juce::AudioBuffer<float>& buf, int start, int num, const std::vector<float>& p) override
+    {
+        const float  depth  = p.empty() ? 0.7f : p[0];
+        const double floorG = sa::duckerGain (0.0, depth, 0.0, 1.0);
+        const double hold   = sa::duckerHoldSeconds (p.size() > 1 ? p[1] : 0.3f) * sr;
+        const double relS   = sa::duckerReleaseSeconds (p.size() > 2 ? p[2] : 0.45f) * sr;
+        const double every  = sa::duckerEveryBeats (p.size() > 3 ? p[3] : 0.0f) * beatSec * sr;
+        const double att    = 0.006 * sr;
+        const int nch = juce::jmin (2, buf.getNumChannels());
+        for (int n = start; n < start + num; ++n, ++clock)
+        {
+            const double t = std::fmod ((double) clock, every);               // since the last hit
+            double g = sa::duckerGain (t / sr, depth, hold / sr, relS / sr);   // hold down, then slew back up
+            const double toNext = every - t;
+            if (toNext < att)                                                 // fade into the next hit
+            {
+                const double f = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (1.0 - toNext / att));
+                g += (floorG - g) * f;
+            }
+            for (int ch = 0; ch < nch; ++ch) buf.getWritePointer (ch)[n] *= (float) g;
+        }
+    }
+};
+
+// Mod FX: one modulated delay line per channel. Chorus (7-30 ms, gentle sweep), Flange (0.3-6 ms,
+// strong feedback for the comb sweep) and Delay (40-300 ms slapback / doubler with a slight wobble
+// and a darker feedback). The right channel's sweep runs a quarter-cycle ahead for width. Base time
+// is smoothed (~10 ms) so the LFO / transformers can move it without zipper noise. Throws gate what
+// goes IN to the line; the dry sound is never touched.
+struct ModProc : Proc
+{
+    double sr = 44100.0, phase = 0.0, baseS = -1.0, smA = 0.0, toneA = 0.0;
+    int cap = 2, wp = 0;
+    std::vector<float> line[2];
+    float lpz[2] = { 0, 0 };
+    SendGain send;
+    void prepare (double s, double, const std::vector<float>&) override
+    {
+        sr = s; phase = 0.0; baseS = -1.0; wp = 0; lpz[0] = lpz[1] = 0.0f;
+        cap = (int) std::ceil (0.32 * sr) + 4;                 // 300 ms + sweep
+        for (auto& l : line) l.assign ((size_t) cap, 0.0f);
+        smA   = 1.0 - std::exp (-1.0 / (0.010 * sr));
+        toneA = 1.0 - std::exp (-2.0 * juce::MathConstants<double>::pi * 4500.0 / sr);
+        send.prepare (sr);
+    }
+
+    float tap (const std::vector<float>& l, double d) const
+    {
+        double rp = (double) wp - d;
+        while (rp < 0.0) rp += cap;
+        const int i0 = (int) rp;
+        const float fr = (float) (rp - i0);
+        const float a = l[(size_t) (i0 % cap)], b = l[(size_t) ((i0 + 1) % cap)];
+        return a + fr * (b - a);
+    }
+
+    void process (juce::AudioBuffer<float>& buf, int start, int num, const std::vector<float>& p) override
+    {
+        const int mode = (int) std::round (p.size() > 5 ? p[5] : 0.0f);
+        const double rate  = sa::modRateHz (mode, p[0]);
+        const double depth = sa::modDepthMs (mode, p.size() > 1 ? p[1] : 0.5f) * 0.001 * sr;
+        const double baseT = sa::modTimeMs (mode, p.size() > 2 ? p[2] : 0.4f) * 0.001 * sr;
+        const float  fb    = (float) sa::modFeedback (mode, p.size() > 3 ? p[3] : 0.25f);
+        send.set (p, 6);
+        const float  mix   = juce::jlimit (0.0f, 1.0f, p.size() > 4 ? p[4] : 0.5f);
+        if (baseS < 0.0) baseS = baseT;
+        const int nch = juce::jmin (2, buf.getNumChannels());
+        const double inc = rate / sr, twoPi = juce::MathConstants<double>::twoPi;
+        for (int n = start; n < start + num; ++n)
+        {
+            baseS += smA * (baseT - baseS);
+            const float sg = send.next();
+            for (int ch = 0; ch < nch; ++ch)
+            {
+                auto* d = buf.getWritePointer (ch);
+                const double sw = 0.5 + 0.5 * std::sin (twoPi * (phase + 0.25 * ch));
+                const double dl = juce::jlimit (1.0, (double) cap - 2.0, baseS + depth * sw);
+                float wet = tap (line[ch], dl);
+                if (mode == kModDelay) { lpz[ch] += (float) toneA * (wet - lpz[ch]); wet = lpz[ch]; }   // darker repeats
+                const float x = d[n];
+                line[ch][(size_t) wp] = std::tanh (x * sg + wet * fb);
+                d[n] = x * (1.0f - mix) + wet * mix;
+            }
+            wp = (wp + 1) % cap;
+            phase += inc;
+            if (phase >= 1.0) phase -= 1.0;
+        }
+    }
+};
+
 std::unique_ptr<Proc> makeProc (sa::FxType t)
 {
     switch (t)
@@ -756,6 +990,8 @@ std::unique_ptr<Proc> makeProc (sa::FxType t)
         case sa::FxType::Reverb:      return std::make_unique<ReverbProc>();
         case sa::FxType::Limiter:     return std::make_unique<LimiterProc>();
         case sa::FxType::Autopan:     return std::make_unique<AutopanProc>();
+        case sa::FxType::Ducker:      return std::make_unique<DuckerProc>();
+        case sa::FxType::Mod:         return std::make_unique<ModProc>();
         default: return nullptr;
     }
 }
@@ -765,20 +1001,38 @@ void FxRack::process (juce::AudioBuffer<float>& buffer, double sampleRate, doubl
                       const FxModulation& mod, const FxMeterSink* meter) const
 {
     // Build the active chain (in order) with fresh, prepared processors.
-    struct Entry { int slot; std::unique_ptr<Proc> proc; lfo::Block lfo; };
+    struct Entry { int slot; std::unique_ptr<Proc> proc; };
     std::vector<Entry> chain;
+    int lfoSlot = -1;                                             // the LFO layer, if on
+    int throwsSlot = -1;                                          // the Throws unit, if on
     for (int i = 0; i < kNumSlots; ++i)
     {
         const auto& s = slotArray[i];
+        if (s.type == FxType::Lfo)    { if (s.on) lfoSlot = i; continue; }      // makes no sound itself
+        if (s.type == FxType::Throws) { if (s.on) throwsSlot = i; continue; }   // nor does this
         if (! s.on || ! fxInfo (s.type).implemented) continue;
         if (auto pr = makeProc (s.type))
         {
             pr->prepare (sampleRate, tempoBpm, s.params);
-            Entry e { i, std::move (pr), {} };
-            e.lfo.prepare (fxInfo (s.type), sampleRate, tempoBpm, i);
-            chain.push_back (std::move (e));
+            chain.push_back ({ i, std::move (pr) });
         }
     }
+    lfo::Block lfoBlock;
+    lfoBlock.prepare (sampleRate, tempoBpm);
+
+    // A slot's params for this block: knob + transformers (clamped; discrete params left as-is).
+    auto effective = [&] (int slot, int start)
+    {
+        const auto& info = fxInfo (slotArray[slot].type);
+        std::vector<float> ep = slotArray[slot].params;
+        for (int pi = 0; pi < (int) ep.size(); ++pi)
+        {
+            if (pi < (int) info.params.size() && info.params[pi].isSeg()) continue;
+            const float add = mod.paramAdd ? mod.paramAdd (slot, pi, start) : 0.0f;
+            ep[pi] = juce::jlimit (0.0f, 1.0f, ep[pi] + add);
+        }
+        return ep;
+    };
 
     const int N = buffer.getNumSamples();
     for (int start = 0; start < N; start += kBlock)
@@ -787,17 +1041,37 @@ void FxRack::process (juce::AudioBuffer<float>& buffer, double sampleRate, doubl
 
         if (mod.preGain) { const float gp = mod.preGain (start); if (gp != 1.0f) buffer.applyGain (start, num, gp); }
 
+        // The LFO for this block (transformers may move its rate / depth too).
+        float lfoOff = 0.0f;
+        lfo::Target lfoTgt;
+        if (lfoSlot >= 0)
+        {
+            const auto lp = effective (lfoSlot, start);
+            lfoOff = lfoBlock.offset (lp);
+            lfoTgt = lfo::target (lp);
+            lfoBlock.advance (lp, num);
+        }
+
+        // Throws: this block's Send for its Delay / Reverb / Mod FX (by 1/16 step of the bar).
+        float throwSend = 1.0f;
+        FxType throwTo = FxType::Delay;
+        if (throwsSlot >= 0)
+        {
+            const auto tp = effective (throwsSlot, start);
+            throwTo = throws::targetType (tp);
+            throwSend = throws::sendFor (tp, throws::stepAt (start, sampleRate, tempoBpm));
+        }
+
         for (auto& e : chain)
         {
-            const auto& info = fxInfo (slotArray[e.slot].type);
-            std::vector<float> ep = slotArray[e.slot].params;     // effective (modulated) params for this block
-            for (int pi = 0; pi < (int) ep.size(); ++pi)
+            std::vector<float> ep = effective (e.slot, start);    // effective (modulated) params for this block
+            if (throwsSlot >= 0 && slotArray[e.slot].type == throwTo)   // Throws plays the effect's Send
             {
-                if (pi < (int) info.params.size() && info.params[pi].isSeg()) continue;   // discrete: leave as-is
-                const float add = mod.paramAdd ? mod.paramAdd (e.slot, pi, start) : 0.0f;
-                ep[pi] = juce::jlimit (0.0f, 1.0f, ep[pi] + add);
+                const int sp = throws::sendParam (throwTo);
+                if (juce::isPositiveAndBelow (sp, (int) ep.size())) ep[(size_t) sp] = throwSend;
             }
-            e.lfo.apply (ep, num);                                 // assignable LFO (no-op if none / depth 0)
+            if (lfoOff != 0.0f && slotArray[e.slot].type == lfoTgt.type && juce::isPositiveAndBelow (lfoTgt.param, (int) ep.size()))
+                ep[(size_t) lfoTgt.param] += lfoOff;               // unclamped: the proc clamps / maps it
             e.proc->process (buffer, start, num, ep);
 
             if (meter && meter->capture)   // post-effect output peak + this effect's gain reduction

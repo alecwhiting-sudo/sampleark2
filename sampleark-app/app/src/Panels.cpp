@@ -193,7 +193,8 @@ void drawTransformerShape (Graphics& g, juce::Rectangle<float> wa, const sa::Tra
 
 // Per-effect editor graph drawn from the slot's live parameters.
 void drawFxGraph (Graphics& g, Rectangle<float> a, const sa::FxSlot& slot,
-                  const std::vector<float>* paramsOverride = nullptr, double delaySeconds = -1.0)
+                  const std::vector<float>* paramsOverride = nullptr, double delaySeconds = -1.0,
+                  double tempoBpm = 120.0)
 {
     const auto& p = (paramsOverride != nullptr && paramsOverride->size() == slot.params.size())
                         ? *paramsOverride : slot.params;
@@ -314,6 +315,100 @@ void drawFxGraph (Graphics& g, Rectangle<float> a, const sa::FxSlot& slot,
             }
             path.lineTo (X (1), Y (0)); path.lineTo (X (0), Y (0)); path.closeSubPath();
             g.setColour (colour::accent.withAlpha (0.18f)); g.fillPath (path);
+            g.setColour (colour::accent); g.strokePath (path, juce::PathStrokeType (2.0f));
+            break;
+        }
+        case sa::FxType::Mod:
+        {
+            // The delay time sweeping over two cycles of the internal LFO, on a 0..max-ms scale
+            // for the mode (base line + sweep), so Time lifts it and Depth widens it.
+            const int mode = (int) std::round (p.size() > 5 ? p[5] : 0.0f);
+            const double maxMs = sa::modTimeMs (mode, 1.0f) + sa::modDepthMs (mode, 1.0f);
+            const double base = sa::modTimeMs (mode, p.size() > 2 ? p[2] : 0.4f);
+            const double dep  = sa::modDepthMs (mode, p.size() > 1 ? p[1] : 0.5f);
+            g.setColour (colour::accent.withAlpha (0.35f));
+            g.fillRect (a.getX(), Y ((float) (base / maxMs)), a.getWidth(), 1.0f);
+            for (int i = 0; i <= N; ++i)
+            {
+                const double x = (double) i / N;
+                const double ms = base + dep * (0.5 + 0.5 * std::sin (juce::MathConstants<double>::twoPi * 2.0 * x));
+                const float px = X ((float) x), py = Y ((float) (ms / maxMs));
+                if (i == 0) path.startNewSubPath (px, py); else path.lineTo (px, py);
+            }
+            g.setColour (colour::accent); g.strokePath (path, juce::PathStrokeType (2.0f));
+            break;
+        }
+        case sa::FxType::Throws:
+        {
+            // One bar: the send level on each 1/16 (lit = SEND, the rest = LOW).
+            for (int b = 0; b <= 4; ++b)
+            {
+                g.setColour (colour::faint);
+                g.fillRect (X ((float) b / 4.0f), a.getY(), 1.0f, a.getHeight());
+            }
+            for (int st = 0; st < sa::throws::kSteps; ++st)
+            {
+                const float lv = sa::throws::sendFor (p, st);
+                const float x0 = X ((float) st / 16.0f) + 2.0f, x1 = X ((float) (st + 1) / 16.0f) - 2.0f;
+                const auto bar = juce::Rectangle<float>::leftTopRightBottom (x0, Y (lv * 0.9f), x1, a.getBottom());
+                g.setColour (sa::throws::stepOn (p, st) ? colour::accent : colour::accent.withAlpha (0.25f));
+                g.fillRect (bar);
+            }
+            break;
+        }
+        case sa::FxType::Lfo:
+        {
+            // The wave over two bars at the current tempo (or two cycles when free), scaled by depth
+            // and placed by polarity around the knob line in the middle.
+            const double beatSec = 60.0 / juce::jmax (1.0, tempoBpm);
+            const double cyc = sa::lfo::cycleSeconds (p, tempoBpm);
+            const bool synced = std::round (p[(size_t) sa::lfo::pSync]) > 0.5f;
+            const double cycles = synced ? 8.0 * beatSec / cyc : 2.0;
+            if (synced)
+                for (int b = 0; b <= 8; ++b)                                 // beat grid, bars brighter
+                {
+                    g.setColour (b % 4 == 0 ? colour::faint : colour::borderSubtle);
+                    g.fillRect (X ((float) b / 8.0f), a.getY(), 1.0f, a.getHeight());
+                }
+            g.setColour (colour::faint); g.drawLine (a.getX(), Y (0.5f), a.getRight(), Y (0.5f), 0.6f);
+            const auto shape = (sa::lfo::Shape) (int) std::round (p[(size_t) sa::lfo::pShape]);
+            const int pol = (int) std::round (p[(size_t) sa::lfo::pPolarity]);
+            const float depth = juce::jmax (0.05f, p[(size_t) sa::lfo::pDepth]);
+            const int M = juce::jmax (N, (int) a.getWidth());
+            for (int i = 0; i <= M; ++i)
+            {
+                float v = sa::lfo::preview (shape, cycles * i / M);
+                if (pol == 1) v = 0.5f * (v + 1.0f);
+                if (pol == 2) v = -0.5f * (v + 1.0f);
+                const float px = X ((float) i / M), py = Y (0.5f + 0.45f * depth * v);
+                if (i == 0) path.startNewSubPath (px, py); else path.lineTo (px, py);
+            }
+            g.setColour (colour::accent); g.strokePath (path, juce::PathStrokeType (2.0f));
+            break;
+        }
+        case sa::FxType::Ducker:
+        {
+            // Gain over two bars at the current tempo: a dip on each hit, slewing back up.
+            const double beatSec = 60.0 / juce::jmax (1.0, tempoBpm);
+            const double span = 8.0 * beatSec;
+            const double every = sa::duckerEveryBeats (p.size() > 3 ? p[3] : 0.0f) * beatSec;
+            const double rel = sa::duckerReleaseSeconds (p.size() > 2 ? p[2] : 0.45f);
+            const double fl = sa::duckerFloorGain (p[0]);
+            const double hold = sa::duckerHoldSeconds (p.size() > 1 ? p[1] : 0.3f);
+            for (int b = 0; b <= 8; ++b)                                     // beat grid, bars brighter
+            {
+                g.setColour (b % 4 == 0 ? colour::faint : colour::borderSubtle);
+                g.fillRect (X ((float) b / 8.0f), a.getY(), 1.0f, a.getHeight());
+            }
+            const int M = juce::jmax (N, (int) a.getWidth());
+            for (int i = 0; i <= M; ++i)
+            {
+                const double t = std::fmod (span * i / M, every);
+                const double gain = sa::duckerGain (t, p[0], hold, rel);
+                const float px = X ((float) i / M), py = Y ((float) gain * 0.9f + 0.05f);
+                if (i == 0) path.startNewSubPath (px, py); else path.lineTo (px, py);
+            }
+            g.setColour (colour::accent.withAlpha (0.35f)); g.fillRect (a.getX(), Y ((float) fl * 0.9f + 0.05f), a.getWidth(), 1.0f);
             g.setColour (colour::accent); g.strokePath (path, juce::PathStrokeType (2.0f));
             break;
         }
@@ -1792,7 +1887,11 @@ void RackPanel::paint (Graphics& g)
 
         // name + summary (live params for implemented effects; "v1.5" for placeholders)
         String sub;
-        if (impl)
+        if (impl && slot.type == FxType::Lfo)
+            sub = lfo::summary (slot.params);
+        else if (impl && slot.type == FxType::Throws)
+            sub = throws::summary (slot.params);
+        else if (impl)
         {
             sub = String (info.params[0].label).toLowerCase() + " " + String (juce::roundToInt (slot.params[0] * 100));
             if (info.params.size() >= 2)
@@ -1871,6 +1970,7 @@ void DetailPanel::buildEditor()
     tailButtons.clear();
     tailKnob.reset();
     lfoEditor.reset();
+    throwsEditor.reset();
     if (engine == nullptr) { builtSlot = -1; return; }
 
     powerB.setFontSize (9.0f);
@@ -1884,8 +1984,19 @@ void DetailPanel::buildEditor()
     const auto& slot = engine->rack().slots()[sel];
     const auto& info = fxInfo (slot.type);
 
-    const int numMain = lfo::has (info) ? info.lfoBase : (int) info.params.size();   // LFO params get their own section
-    for (int i = 0; i < numMain; ++i)
+    const int numMain = (slot.type == FxType::Lfo || slot.type == FxType::Throws) ? 0 : (int) info.params.size();   // own editors
+    std::vector<int> order;                                  // knob order on screen (= param order, except:)
+    for (int i = 0; i < numMain; ++i) order.push_back (i);
+    if (slot.type == FxType::Compression && numMain > 5)     // Input (appended param 5) leads, as in signal flow
+    { order.erase (order.begin() + 5); order.insert (order.begin(), 5); }
+    // Send (appended last) sits just before Mix, as on a mixer: how much goes in, then dry/wet.
+    if (const int sp = throws::sendParam (slot.type); sp >= 0 && sp < numMain)
+    {
+        const int mixP = slot.type == FxType::Reverb ? 2 : 4;
+        order.erase (std::find (order.begin(), order.end(), sp));
+        order.insert (std::find (order.begin(), order.end(), mixP), sp);
+    }
+    for (int i : order)
     {
         const auto& pr = info.params[i];
         if (pr.isSeg())
@@ -1926,7 +2037,9 @@ void DetailPanel::buildEditor()
                 {
                     if (engine == nullptr) return {};
                     const auto& s = engine->rack().slots()[(size_t) engine->selectedSlot()];
-                    return juce::String (juce::roundToInt (sa::delayTimeSeconds (s.params, engine->tempo()) * 1000.0)) + " ms";
+                    // live while playing (follows the LFO / transformers), else the set time
+                    const double live = engine->liveDelaySeconds (engine->selectedSlot());
+                    return juce::String (juce::roundToInt ((live > 0.0 ? live : sa::delayTimeSeconds (s.params, engine->tempo())) * 1000.0)) + " ms";
                 };
                 k->snap = [this] (float v)
                 {
@@ -1948,8 +2061,42 @@ void DetailPanel::buildEditor()
                     const double ms = sa::delaySlewMs (v);
                     return ms >= 1000.0 ? juce::String (ms / 1000.0, 2) + " s" : juce::String (juce::roundToInt (ms)) + " ms";
                 };
+            else if (slot.type == FxType::Compression && i == 5)                                                   // input gain
+                k->valueText = [] (float v)
+                {
+                    const int db = juce::roundToInt (sa::compInputDb (v));
+                    return (db > 0 ? "+" : "") + juce::String (db) + " dB";
+                };
             else if (slot.type == FxType::Compression && i == 0)                                                   // threshold
                 k->valueText = [] (float v) { return juce::String (juce::roundToInt (-48.0f * (1.0f - v))) + " dB"; };
+            else if (slot.type == FxType::Mod && i <= 3)                // rate / depth / time / feedback, in the mode's units
+                k->valueText = [this, i] (float v) -> juce::String
+                {
+                    if (engine == nullptr) return {};
+                    const auto& s = engine->rack().slots()[(size_t) engine->selectedSlot()];
+                    const int mode = (int) std::round (s.params.size() > 5 ? s.params[5] : 0.0f);
+                    if (i == 0) { const double hz = sa::modRateHz (mode, v); return juce::String (hz, hz < 1.0 ? 2 : 1) + " Hz"; }
+                    if (i == 1) return juce::String (sa::modDepthMs (mode, v), 1) + " ms";
+                    if (i == 2) { const double ms = sa::modTimeMs (mode, v); return juce::String (ms, ms < 10.0 ? 1 : 0) + " ms"; }
+                    return juce::String (juce::roundToInt (sa::modFeedback (mode, v) * 100.0)) + "%";
+                };
+            else if (slot.type == FxType::Ducker && i == 0)                                                        // depth
+                k->valueText = [] (float v)
+                {
+                    const double db = sa::duckerDepthDb (v);
+                    return db <= -99.0 ? juce::String ("mute") : juce::String (juce::roundToInt (db)) + " dB";
+                };
+            else if (slot.type == FxType::Ducker && (i == 1 || i == 2))                                           // hold / release
+                k->valueText = [i] (float v)
+                {
+                    const double ms = (i == 2 ? sa::duckerReleaseSeconds (v) : sa::duckerHoldSeconds (v)) * 1000.0;
+                    return ms >= 1000.0 ? juce::String (ms / 1000.0, 2) + " s" : juce::String (juce::roundToInt (ms)) + " ms";
+                };
+            else if (i == throws::sendParam (slot.type))                                                          // send
+                k->valueText = [] (float v) { return v <= 0.0001f ? juce::String ("none") : juce::String (juce::roundToInt (v * 100.0f)) + "% in"; };
+            else if ((slot.type == FxType::Delay && i == 4) || (slot.type == FxType::Reverb && i == 2)
+                     || (slot.type == FxType::Mod && i == 4))                                                     // mix
+                k->valueText = [] (float v) { return juce::String (juce::roundToInt (v * 100.0f)) + "% wet"; };
             else if (slot.type == FxType::Filter && i == 4)
                 k->valueText = [] (float v) { return juce::String (juce::roundToInt (v * 100.0f)) + "% wet"; };
             else if ((slot.type == FxType::Compression && i == 4) || (slot.type == FxType::Limiter && i == 2))
@@ -1990,13 +2137,32 @@ void DetailPanel::buildEditor()
         tailKnob->onValueChange = [this, sel] (float v) { engine->rackSetTailAmount (sel, v); };
         addAndMakeVisible (*tailKnob);
     }
-    if (lfo::has (info))
+    if (slot.type == FxType::Lfo)
     {
-        lfoEditor = std::make_unique<LfoEditor> (info,
+        lfoEditor = std::make_unique<LfoEditor> (
             [this, sel] { return engine->rack().slots()[(size_t) sel].params; },
             [this, sel] (int pi, float v) { engine->rackSetParam (sel, pi, v); },
-            [this] { return engine->tempo(); });
+            [this] { return engine->tempo(); },
+            [this] (FxType t)
+            {
+                for (const auto& s : engine->rack().slots()) if (s.type == t) return s.on;
+                return false;
+            });
         addAndMakeVisible (*lfoEditor);
+    }
+
+    if (slot.type == FxType::Throws)
+    {
+        throwsEditor = std::make_unique<ThrowsEditor> (
+            [this, sel] { return engine->rack().slots()[(size_t) sel].params; },
+            [this, sel] (int pi, float v) { engine->rackSetParam (sel, pi, v); },
+            [this] (FxType t)
+            {
+                for (const auto& s : engine->rack().slots()) if (s.type == t) return s.on;
+                return false;
+            },
+            [this] { return engine->liveThrowStep(); });
+        addAndMakeVisible (*throwsEditor);
     }
 
     applyEditorLooks();
@@ -2022,6 +2188,7 @@ void DetailPanel::applyEditorLooks()
     const auto& slot = engine->rack().slots()[engine->selectedSlot()];
     applyPowerLook();
     if (lfoEditor != nullptr) lfoEditor->refresh();
+    if (throwsEditor != nullptr) throwsEditor->refresh();
 
     for (int m = 0; m < tailButtons.size(); ++m)
     {
@@ -2067,17 +2234,54 @@ void DetailPanel::refresh()
     repaint();
 }
 
+bool DetailPanel::updateLive()
+{
+    if (engine == nullptr || knobs.isEmpty()) return false;
+    const int sel = engine->selectedSlot();
+    if (sel != builtSlot) return false;
+    const bool on = engine->isPlaying() && engine->isSlotModulated (sel);
+    if (! on)
+    {
+        bool had = false;
+        for (auto* k : knobs) { had |= k->isLive(); k->setLive (-1.0f); }
+        return had;
+    }
+    const auto& slot = engine->rack().slots()[(size_t) sel];
+    const auto lp = engine->liveParams (sel);
+    for (int i = 0; i < knobs.size(); ++i)
+    {
+        const int pi = knobParamIndex[(size_t) i];
+        if (pi < 0 || pi >= (int) lp.size()) continue;
+        float v = lp[(size_t) pi];
+        if (slot.type == FxType::Delay && pi == 0)   // Time: from the time actually sounding
+        {
+            if (delaySyncIdx (slot) > 0)
+                v = (float) juce::jmax (0, delaySyncRank (engine->liveDelaySyncIndex (sel))) / (float) (kDelaySyncSteps - 1);
+            else
+                v = (float) juce::jlimit (0.0, 1.0, (engine->liveDelaySeconds (sel) * 1000.0 - 1.0) / 999.0);
+        }
+        // only knobs the modulation actually moves go live
+        knobs[i]->setLive (std::abs (v - knobPosition (slot, pi)) > 1.0e-4f || knobs[i]->isLive() ? v : -1.0f);
+    }
+    return true;
+}
+
 int DetailPanel::graphHeight() const
 {
     // Squeeze toward 200 when the panel is tall; floor at 120 so the controls
     // (not the graph) are what scrolls when the panel is short.
     const int avail = getHeight() - 39 - 24;     // header + top/bottom (12 each) margins
-    return juce::jlimit (120, 200, avail - (12 + 70 + extraControlsH()));
+    return juce::jlimit (120, 200, avail - (12 + knobRowH() + extraControlsH()));
 }
 
 int DetailPanel::contentHeight() const
 {
-    return 39 + 12 + graphHeight() + 12 + 70 + extraControlsH() + 12;   // header + margins + graph + controls
+    return 39 + 12 + graphHeight() + 12 + knobRowH() + extraControlsH() + 12;   // header + margins + graph + controls
+}
+
+int DetailPanel::knobRowH() const
+{
+    return (knobs.isEmpty() && tailKnob == nullptr) ? 0 : 70;   // the LFO has no knob row of its own
 }
 
 int DetailPanel::extraControlsH() const
@@ -2085,7 +2289,8 @@ int DetailPanel::extraControlsH() const
     int h = 0;
     for (size_t grp = 0; grp < segParams.size(); ++grp) h += 8 + 24;
     if (! tailButtons.isEmpty()) h += 8 + 24;
-    if (lfoEditor != nullptr)    h += 14 + LfoEditor::preferredHeight();
+    if (lfoEditor != nullptr)    h += (knobRowH() > 0 ? 14 : 0) + LfoEditor::preferredHeight();
+    if (throwsEditor != nullptr) h += ThrowsEditor::preferredHeight();
     return h;
 }
 
@@ -2110,7 +2315,7 @@ void DetailPanel::resized()
     body.setHeight (contentHeight());            // natural height so rows below land correctly
     body.removeFromTop (graphHeight());
     body.removeFromTop (12);
-    auto row = body.removeFromTop (70);
+    auto row = body.removeFromTop (knobRowH());
     // 54 px knobs, 9 px apart; squeezed (down to 46 / 3) when an effect has more than fit.
     const int nKnobs = knobs.size() + (tailKnob != nullptr ? 1 : 0);
     int kw = 54, kg = 9;
@@ -2144,9 +2349,11 @@ void DetailPanel::resized()
             tailRow.removeFromLeft (4);
         }
     }
+    if (throwsEditor != nullptr)
+        throwsEditor->setBounds (body.removeFromTop (ThrowsEditor::preferredHeight()));
     if (lfoEditor != nullptr)
     {
-        body.removeFromTop (14);
+        if (knobRowH() > 0) body.removeFromTop (14);
         lfoEditor->setBounds (body.removeFromTop (LfoEditor::preferredHeight()));
     }
 }
@@ -2201,6 +2408,19 @@ void DetailPanel::handleGraphDrag (const juce::MouseEvent& e)
         case FxType::Filter:     engine->rackSetParam (sel, 0, nx); engine->rackSetParam (sel, 1, ny); break; // cutoff / reso
         case FxType::Distortion: engine->rackSetParam (sel, 0, ny); engine->rackSetParam (sel, 1, nx); break; // drive / tone
         case FxType::Bitcrush:   engine->rackSetParam (sel, 0, ny); engine->rackSetParam (sel, 1, nx); break; // bits / rate
+        case FxType::Mod:        engine->rackSetParam (sel, 0, nx); engine->rackSetParam (sel, 1, ny); break; // rate / depth
+        case FxType::Throws:     // X picks a step and turns it on, Y = send
+        {
+            const int st = juce::jlimit (0, throws::kSteps - 1, (int) (nx * throws::kSteps));
+            engine->rackSetParam (sel, throws::pStep0 + st, 1.0f);
+            engine->rackSetParam (sel, throws::pSend, ny);
+            break;
+        }
+        case FxType::Lfo:        // X = rate (free only), Y = depth
+            if (std::round (slot.params[(size_t) lfo::pSync]) < 0.5f) engine->rackSetParam (sel, lfo::pRate, nx);
+            engine->rackSetParam (sel, lfo::pDepth, ny);
+            break;
+        case FxType::Ducker:     engine->rackSetParam (sel, 0, 1.0f - ny); engine->rackSetParam (sel, 2, nx); break; // depth (drag down) / release
         case FxType::Delay:   // X = time (free) or division (synced), Y = feedback
         {
             const int syncIdx = (int) std::round (slot.params.size() > 5 ? slot.params[5] : 0.0f);
@@ -2282,7 +2502,8 @@ void DetailPanel::paint (Graphics& g)
             std::vector<float> live;
             if (morphing) live = engine->liveParams (engine->selectedSlot());
             drawFxGraph (g, graph, slot, morphing ? &live : nullptr,
-                         slot.type == FxType::Delay ? engine->liveDelaySeconds (engine->selectedSlot()) : -1.0);
+                         slot.type == FxType::Delay ? engine->liveDelaySeconds (engine->selectedSlot()) : -1.0,
+                         engine->tempo());
 
             if (morphing)
             {

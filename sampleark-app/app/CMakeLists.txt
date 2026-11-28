@@ -15,6 +15,8 @@ target_sources(SampleArk PRIVATE
     src/AudioEngine.cpp
     src/FxRack.cpp
     src/FxLfo.cpp
+    src/FxThrows.cpp
+    src/ThrowsEditor.cpp
     src/Transformer.cpp
     src/Variations.cpp
 )

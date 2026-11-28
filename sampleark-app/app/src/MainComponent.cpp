@@ -733,13 +733,15 @@ void MainComponent::timerCallback()
         source.repaint();
         transformers.repaint();   // move the transformer playhead while playing
         // morph the FX graph in step with the modulation, and move the dynamics meters
-        if (engine.isSlotModulated (engine.selectedSlot()) || engine.hasMeter (engine.selectedSlot()))
+        if (engine.isSlotModulated (engine.selectedSlot()) || engine.hasMeter (engine.selectedSlot())
+            || engine.rack().slots()[(size_t) engine.selectedSlot()].type == FxType::Throws)   // step playhead
             detail.repaint();
     }
     else if (engine.hasFile() && ! engine.thumbnail().isFullyLoaded())
     {
         source.repaint();
     }
+    detail.updateLive();   // modulated knobs follow the playhead; snap back when stopped
 
     // PLAY ALL playlist: when the current entry finishes, wait a ~1 s gap, then play the next.
     if (playlistActive)

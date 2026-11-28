@@ -108,6 +108,8 @@ public:
     bool isSlotModulated (int slot) const;      // a transformer or the slot's own LFO moves it
     // The slot's LFO at the playhead: offset added to param `target` (0 / -1 when idle or off).
     float liveLfoOffset (int slot, int& target) const;
+    // The Throws step (0..15) under the playhead, or -1 when stopped / the unit is off.
+    int liveThrowStep() const;
 
     // Dynamics metering captured during the main render (Compression/Limiter editors). Output
     // level is post-effect (post-makeup) dBFS; gain reduction is dB (>= 0). "At" variants read the
