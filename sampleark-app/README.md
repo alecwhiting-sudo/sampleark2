@@ -60,11 +60,12 @@ Apple with `notarytool --wait`, staples the ticket, then **packages and verifies
 the package** — not the thing it just built:
 
 ```
-dist/SampleArk-universal-2026-08-21_0755/        SampleArk.app + the user guide
-dist/SampleArk-universal-2026-08-21_0755.zip     what you send
+dist/SampleArk-0.1.0-universal-2026-12-13_1200/        SampleArk.app + the user guide
+dist/SampleArk-0.1.0-universal-2026-12-13_1200.zip     what you send
 ```
 
-The folder is named for the architectures and the moment the binary was built.
+The folder is named for the version (`project(... VERSION)` in the top-level
+CMakeLists), the architectures and the moment the binary was built.
 Before printing the path, the script unpacks the zip somewhere clean and checks
 that what a recipient receives passes Gatekeeper, carries a valid stapled
 ticket, and ships a guide byte-identical to `USER_GUIDE.txt` — a stale hand-copied

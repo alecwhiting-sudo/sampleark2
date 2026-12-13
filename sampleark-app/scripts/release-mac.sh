@@ -73,7 +73,8 @@ case "$ARCHS" in
   *x86_64*arm64*|*arm64*x86_64*) LABEL="universal" ;;
   *)                             LABEL="${ARCHS// /-}" ;;
 esac
-OUT="dist/SampleArk-$LABEL-$STAMP"
+VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist" 2>/dev/null || echo unknown)
+OUT="dist/SampleArk-$VER-$LABEL-$STAMP"
 
 echo "==> packaging $OUT"
 rm -rf "$OUT" "$OUT.zip"
@@ -94,6 +95,7 @@ xcrun stapler validate "$GOT/SampleArk.app" >/dev/null 2>&1   || die "the packag
 cmp -s USER_GUIDE.txt "$GOT/SampleArk User Guide.txt"   || die "the packaged guide differs from USER_GUIDE.txt"
 
 echo
+echo "    version       : $VER"
 echo "    architectures : $ARCHS"
 echo "    minimum macOS : $(otool -l "$GOT/SampleArk.app/Contents/MacOS/SampleArk" | awk '/minos/{print $2; exit}')"
 echo "    gatekeeper    : $(spctl --assess --type exec -vv "$GOT/SampleArk.app" 2>&1 | awk -F= '/source=/{print $2}')"
