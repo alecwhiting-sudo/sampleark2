@@ -101,5 +101,43 @@ echo "    minimum macOS : $(otool -l "$GOT/SampleArk.app/Contents/MacOS/SampleAr
 echo "    gatekeeper    : $(spctl --assess --type exec -vv "$GOT/SampleArk.app" 2>&1 | awk -F= '/source=/{print $2}')"
 echo "    guide         : matches USER_GUIDE.txt"
 echo
-echo "==> send this:"
-echo "    $PWD/$OUT.zip"
+echo "    zip           : $OUT.zip"
+
+# ---- DMG: what the website serves ------------------------------------------
+# Browsers flag a low-volume .zip as "not commonly downloaded"; a signed and
+# notarised disk image, the same shape RatMode ships, does not trip that. The
+# DMG holds the stapled app, the guide and an Applications shortcut, and is
+# itself signed, notarised and stapled, then checked the way Gatekeeper will
+# check it: the image on open, and the app inside it on launch.
+DMG="dist/SampleArk-$VER.dmg"
+STAGE=$(mktemp -d)
+trap 'rm -rf "$VERIFY" "$STAGE"' EXIT
+/usr/bin/ditto "$OUT/SampleArk.app" "$STAGE/SampleArk.app"
+cp USER_GUIDE.txt "$STAGE/SampleArk User Guide.txt"
+ln -s /Applications "$STAGE/Applications"
+
+echo "==> creating $DMG"
+rm -f "$DMG"
+hdiutil create -volname "SampleArk $VER" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+codesign --sign "$IDENTITY" --timestamp "$DMG"
+
+echo "==> notarising the DMG (profile: $PROFILE)"
+xcrun notarytool submit "$DMG" --keychain-profile "$PROFILE" --wait
+xcrun stapler staple "$DMG"
+xcrun stapler validate "$DMG" >/dev/null                                  || die "the DMG has no valid stapled ticket"
+# spctl is silent on success: go by its exit code.
+spctl --assess --type open --context context:primary-signature "$DMG" >/dev/null 2>&1 \
+                                                                          || die "Gatekeeper rejected the DMG"
+MNT=$(hdiutil attach "$DMG" -nobrowse -readonly | awk -F'\t' '/Volumes/{print $NF}')
+if spctl --assess --type exec "$MNT/SampleArk.app" >/dev/null 2>&1; then AOK=1; else AOK=0; fi
+cmp -s USER_GUIDE.txt "$MNT/SampleArk User Guide.txt" && GOK=1 || GOK=0
+hdiutil detach "$MNT" >/dev/null
+[ "$AOK" -eq 1 ] || die "Gatekeeper rejected the app inside the DMG"
+[ "$GOK" -eq 1 ] || die "the guide inside the DMG differs from USER_GUIDE.txt"
+
+echo
+echo "    dmg           : $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '))"
+echo "    dmg gatekeeper: image accepted, app inside accepted, ticket stapled"
+echo
+echo "==> send this (the website serves the DMG):"
+echo "    $PWD/$DMG"

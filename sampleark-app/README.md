@@ -60,9 +60,18 @@ Apple with `notarytool --wait`, staples the ticket, then **packages and verifies
 the package** — not the thing it just built:
 
 ```
-dist/SampleArk-0.1.0-universal-2026-12-13_1200/        SampleArk.app + the user guide
-dist/SampleArk-0.1.0-universal-2026-12-13_1200.zip     what you send
+dist/SampleArk-0.1.0-universal-2026-12-13_0906/      SampleArk.app + the user guide
+dist/SampleArk-0.1.0-universal-2026-12-13_0906.zip   verified package (handy for direct sends)
+dist/SampleArk-0.1.0.dmg                             what the website serves
 ```
+
+The DMG is the release artefact: a signed, notarised and stapled disk image
+holding the stapled app, the guide and an Applications shortcut, the same
+shape RatMode ships. Browsers flag a low-volume `.zip` as "not commonly
+downloaded"; a notarised DMG does not trip that. The script checks the image
+the way Gatekeeper will (the image on open, the app inside it on launch).
+On the website the file goes into `public/` and `sampleark_download` in
+`content.md` (version, filename, size) points at it.
 
 The folder is named for the version (`project(... VERSION)` in the top-level
 CMakeLists), the architectures and the moment the binary was built.
